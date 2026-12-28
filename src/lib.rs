@@ -1,5 +1,6 @@
 //! Grundbok Lön – fristående plugin för löner till flera anställda (Grundbok protokoll 1).
 
+pub mod agi;
 pub mod anstalld;
 pub mod avgift;
 pub mod bokforing;

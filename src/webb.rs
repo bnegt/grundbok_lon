@@ -1,6 +1,6 @@
 //! HTTP-server för pluginet: hemlighetskontroll, behörighet, startsida och anställda.
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -44,6 +44,7 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
             get(ladda_ner_ett_lonebesked),
         )
         .route("/korningar/{id}/ta-bort", post(form_ta_bort_korning))
+        .route("/agi", get(agi_sida))
         .route(
             "/api/anstallda",
             get(api_lista_anstallda).post(api_skapa_anstalld),
@@ -70,6 +71,8 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         .route("/api/korningar/{id}/bokfor", post(api_bokfor_korning))
         .route("/api/korningar/{id}/skatt", post(api_overfor_skatt))
         .route("/api/korningar/{id}/synka", post(api_synka_korning))
+        .route("/api/agi/{ar}", get(api_agi_ar))
+        .route("/api/agi/{ar}/{manad}", get(api_agi_manad))
         .route("/health", get(halsa))
         .layer(middleware::from_fn_with_state(
             tillstand.clone(),
@@ -588,6 +591,36 @@ async fn api_synka_korning(
     }
 }
 
+async fn api_agi_ar(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(ar): Path<i32>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.berakna_agi_ar(anrop.foretag_id, ar) {
+        Ok(lista) => (StatusCode::OK, Json(lista)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_agi_manad(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path((ar, manad)): Path<(i32, u32)>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.berakna_agi_manad(anrop.foretag_id, ar, manad) {
+        Ok(agi) => (StatusCode::OK, Json(agi)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTML-gränssnitt (serverrenderat för Grundboks isolerade iframe)
 // ---------------------------------------------------------------------------
@@ -1080,6 +1113,7 @@ fn rendera_sida(rubrik: &str, innehall: &str, kontext: &AnropKontext) -> String 
     <nav>
       <a href="{bas}/">Anställda</a>
       <a href="{bas}/korningar">Lönekörningar</a>
+      <a href="{bas}/agi">AGI</a>
     </nav>
     {innehall}
   </main>
@@ -1541,6 +1575,165 @@ fn pdf_svar(filnamn: &str, bytes: Vec<u8>) -> Response {
             ),
         ],
         bytes,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct AgiQuery {
+    ar: Option<i32>,
+    manad: Option<u32>,
+}
+
+async fn agi_sida(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Query(q): Query<AgiQuery>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, true) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let bas = escapa_html(&anrop.kontext.bas_sokvag);
+    let ar = q.ar.unwrap_or(2026);
+    let manader = match tillstand.db.berakna_agi_ar(anrop.foretag_id, ar) {
+        Ok(m) => m,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Html(rendera_sida(
+                    "AGI",
+                    &format!(
+                        "<section class=\"kort\"><p class=\"fel\">{}</p></section>",
+                        escapa_html(&e.to_string())
+                    ),
+                    &anrop.kontext,
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    let mut oversikt_rader = String::new();
+    for m in &manader {
+        let diff_text = if m.avrundningsdiff_avgift_kr != 0 {
+            format!("{:+} kr", m.avrundningsdiff_avgift_kr)
+        } else {
+            "0 kr".to_string()
+        };
+        let status = if m.har_loner {
+            "Bokförd"
+        } else {
+            "Inga löner (noll-AGI)"
+        };
+        oversikt_rader.push_str(&format!(
+            "<tr>
+               <td><a href=\"{bas}/agi?ar={ar}&amp;manad={manad}\">{ar:04}-{manad:02}</a></td>
+               <td>{sista}</td>
+               <td>{status}</td>
+               <td class=\"num\">{r487} kr</td>
+               <td class=\"num\">{r497} kr</td>
+               <td class=\"num\">{summa} kr</td>
+               <td class=\"num\">{diff_text}</td>
+             </tr>",
+            manad = m.manad,
+            sista = escapa_html(&m.sista_dag),
+            r487 = m.ruta_487_kr,
+            r497 = m.ruta_497_kr,
+            summa = m.summa_att_betala_kr,
+        ));
+    }
+
+    let detalj_html = if let Some(vald_manad) = q.manad.filter(|m| (1..=12).contains(m)) {
+        let m = &manader[(vald_manad - 1) as usize];
+        let diff_varning = if m.avrundningsdiff_avgift_kr != 0 {
+            format!(
+                "<p class=\"fel\">Avrundningsskillnad mot bokförd arbetsgivaravgift ({} kr): {:+} kr (enligt Skatteverkets avrundning per avgiftsgrupp).</p>",
+                m.bokford_avgift_kr, m.avrundningsdiff_avgift_kr
+            )
+        } else {
+            String::new()
+        };
+        let individ_html = if m.individuppgifter.is_empty() {
+            "<p class=\"meta\">Inga bokförda löner för denna månad (lämna noll-AGI om företaget är registrerat som arbetsgivare).</p>".to_string()
+        } else {
+            let mut rader = String::new();
+            for ind in &m.individuppgifter {
+                rader.push_str(&format!(
+                    "<tr>
+                       <td>{namn}</td>
+                       <td><code>{pnr}</code></td>
+                       <td class=\"num\">{r011} kr</td>
+                       <td class=\"num\">{r001} kr</td>
+                       <td>{avgift}</td>
+                     </tr>",
+                    namn = escapa_html(&ind.anstalld_namn),
+                    pnr = escapa_html(ind.personnummer.as_str()),
+                    r011 = ind.ruta_011_kr,
+                    r001 = ind.ruta_001_kr,
+                    avgift = escapa_html(&ind.avgift_text),
+                ));
+            }
+            format!(
+                "<table>
+                   <thead>
+                     <tr>
+                       <th>Anställd</th>
+                       <th>Personnummer</th>
+                       <th class=\"num\">Bruttolön (ruta 011)</th>
+                       <th class=\"num\">Skatteavdrag (ruta 001)</th>
+                       <th>Avgiftsgrupp</th>
+                     </tr>
+                   </thead>
+                   <tbody>{rader}</tbody>
+                 </table>"
+            )
+        };
+        format!(
+            "<section class=\"kort\">
+               <h2>Individuppgifter {ar:04}-{vald_manad:02} (sista dag {sista})</h2>
+               <p class=\"meta\">Huvuduppgift: ruta 487 = {r487} kr, ruta 497 = {r497} kr, att betala = {summa} kr.</p>
+               {diff_varning}
+               {individ_html}
+             </section>",
+            sista = escapa_html(&m.sista_dag),
+            r487 = m.ruta_487_kr,
+            r497 = m.ruta_497_kr,
+            summa = m.summa_att_betala_kr,
+        )
+    } else {
+        String::new()
+    };
+
+    let kropp = format!(
+        r#"<section class="kort">
+          <h2>Arbetsgivardeklaration (AGI) – {ar}</h2>
+          <p class="meta">Fyll i uppgifterna manuellt hos Skatteverket – pluginet lämnar inte in något.</p>
+          <table>
+            <thead>
+              <tr>
+                <th>Period</th>
+                <th>Sista dag</th>
+                <th>Status</th>
+                <th class="num">Arbetsgivaravgifter (487)</th>
+                <th class="num">Skatteavdrag (497)</th>
+                <th class="num">Att betala</th>
+                <th class="num">Avrundningsdiff</th>
+              </tr>
+            </thead>
+            <tbody>{oversikt_rader}</tbody>
+          </table>
+        </section>
+        {detalj_html}"#
+    );
+
+    (
+        StatusCode::OK,
+        Html(rendera_sida(
+            "Arbetsgivardeklaration (AGI)",
+            &kropp,
+            &anrop.kontext,
+        )),
     )
         .into_response()
 }
