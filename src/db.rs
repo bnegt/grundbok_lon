@@ -17,6 +17,11 @@ const MIGRERINGAR: &[(i64, &str, &str)] = &[
         "0002_anstallda",
         include_str!("../migrations/0002_anstallda.sql"),
     ),
+    (
+        3,
+        "0003_lonekorningar",
+        include_str!("../migrations/0003_lonekorningar.sql"),
+    ),
 ];
 
 /// Trådsäker handtag till pluginets SQLite-databas.
@@ -78,6 +83,22 @@ impl Db {
             ))
         })?;
         f(&conn)
+    }
+
+    /// Kör en funktion med muterbar låst databasanslutning (t.ex. för transaktioner).
+    pub(crate) fn med_anslutning_mut<T, E>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<crate::anstalld::AnstalldFel>,
+    {
+        let mut conn = self.conn.lock().map_err(|_| {
+            E::from(crate::anstalld::AnstalldFel::Databas(
+                "Databaslåset är förgiftat".into(),
+            ))
+        })?;
+        f(&mut conn)
     }
 
     /// Returnerar högsta applicerade migreringsversionen (0 om inga körts).
@@ -152,17 +173,17 @@ mod tests {
         let dir = tempdir().unwrap();
         let db1 = Db::oppna_i_katalog(dir.path()).unwrap();
         assert!(dir.path().join(DATABAS_FILNAMN).exists());
-        assert_eq!(db1.schema_version().unwrap(), 2);
+        assert_eq!(db1.schema_version().unwrap(), 3);
         drop(db1);
 
         // Att öppna igen ska vara helt idempotent.
         let db2 = Db::oppna_i_katalog(dir.path()).unwrap();
-        assert_eq!(db2.schema_version().unwrap(), 2);
+        assert_eq!(db2.schema_version().unwrap(), 3);
     }
 
     #[test]
     fn i_minnet_fungerar() {
         let db = Db::i_minnet().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), 3);
     }
 }
