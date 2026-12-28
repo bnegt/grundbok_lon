@@ -4,11 +4,14 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Form, Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::anstalld::{Anstalld, AnstalldFel, AnstalldInmatning};
+use crate::lonekorning::{
+    KorningStatus, LonekorningMedRader, NyLonekorning, UppdateraRadInmatning,
+};
 use crate::protokoll::{hemlighet_stammer, AnropKontext};
 use crate::AppTillstand;
 
@@ -22,6 +25,12 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         .route("/anstallda/{id}", post(form_uppdatera_anstalld))
         .route("/anstallda/{id}/avsluta", post(form_avsluta_anstalld))
         .route("/anstallda/{id}/ta-bort", post(form_ta_bort_anstalld))
+        .route("/korningar", get(korningar_sida).post(form_skapa_korning))
+        .route("/korningar/{id}", get(visa_korning_sida))
+        .route("/korningar/{id}/rader/{rad_id}", post(form_uppdatera_rad))
+        .route("/korningar/{id}/granska", post(form_granska_korning))
+        .route("/korningar/{id}/utkast", post(form_aterga_utkast))
+        .route("/korningar/{id}/ta-bort", post(form_ta_bort_korning))
         .route(
             "/api/anstallda",
             get(api_lista_anstallda).post(api_skapa_anstalld),
@@ -33,6 +42,17 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
                 .delete(api_ta_bort_anstalld),
         )
         .route("/api/anstallda/{id}/avsluta", post(api_avsluta_anstalld))
+        .route(
+            "/api/korningar",
+            get(api_lista_korningar).post(api_skapa_korning),
+        )
+        .route(
+            "/api/korningar/{id}",
+            get(api_hamta_korning).delete(api_ta_bort_korning),
+        )
+        .route("/api/korningar/{id}/rader/{rad_id}", put(api_uppdatera_rad))
+        .route("/api/korningar/{id}/granska", post(api_granska_korning))
+        .route("/api/korningar/{id}/utkast", post(api_aterga_utkast))
         .route("/health", get(halsa))
         .layer(middleware::from_fn_with_state(
             tillstand.clone(),
@@ -216,6 +236,115 @@ async fn api_ta_bort_anstalld(
         Err(r) => return r,
     };
     match tillstand.db.ta_bort_anstalld(anrop.foretag_id, id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_lista_korningar(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.lista_lonekorningar(anrop.foretag_id) {
+        Ok(lista) => (StatusCode::OK, Json(lista)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_skapa_korning(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Json(inmatning): Json<NyLonekorning>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.skapa_lonekorning(anrop.foretag_id, &inmatning) {
+        Ok(k) => (StatusCode::CREATED, Json(k)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_hamta_korning(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.hamta_lonekorning(anrop.foretag_id, id) {
+        Ok(Some(k)) => (StatusCode::OK, Json(k)).into_response(),
+        Ok(None) => fel_till_api_svar(AnstalldFel::HittadesInte),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_uppdatera_rad(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path((id, rad_id)): Path<(i64, i64)>,
+    Json(inmatning): Json<UppdateraRadInmatning>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand
+        .db
+        .uppdatera_lonekorning_rad(anrop.foretag_id, id, rad_id, &inmatning)
+    {
+        Ok(k) => (StatusCode::OK, Json(k)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_granska_korning(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.markera_granskad(anrop.foretag_id, id) {
+        Ok(k) => (StatusCode::OK, Json(k)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_aterga_utkast(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.aterga_till_utkast(anrop.foretag_id, id) {
+        Ok(k) => (StatusCode::OK, Json(k)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_ta_bort_korning(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.ta_bort_lonekorning(anrop.foretag_id, id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => fel_till_api_svar(e),
     }
@@ -628,6 +757,7 @@ fn rendera_redigera_sida(
 
 fn rendera_sida(rubrik: &str, innehall: &str, kontext: &AnropKontext) -> String {
     let version = env!("CARGO_PKG_VERSION");
+    let bas = escapa_html(&kontext.bas_sokvag);
     let anvandare_rad = kontext
         .anvandarnamn
         .as_deref()
@@ -669,7 +799,9 @@ fn rendera_sida(rubrik: &str, innehall: &str, kontext: &AnropKontext) -> String 
       color: var(--fg);
       line-height: 1.5;
     }}
-    main {{ max-width: 60rem; margin: 0 auto; }}
+    main {{ max-width: 68rem; margin: 0 auto; }}
+    nav {{ display: flex; gap: 1rem; margin: 0.75rem 0 0 0; }}
+    nav a {{ font-weight: 600; text-decoration: none; color: inherit; padding: 0.25rem 0.5rem; border: 1px solid var(--border); border-radius: 6px; }}
     h1 {{ margin: 0 0 0.25rem 0; font-size: 1.5rem; }}
     h2 {{ margin: 0 0 0.75rem 0; font-size: 1.125rem; }}
     .kort {{
@@ -683,6 +815,7 @@ fn rendera_sida(rubrik: &str, innehall: &str, kontext: &AnropKontext) -> String 
     .fel {{ color: var(--danger); font-weight: 600; }}
     table {{ width: 100%; border-collapse: collapse; font-size: 0.925rem; }}
     th, td {{ text-align: left; padding: 0.5rem; border-bottom: 1px solid var(--border); }}
+    tfoot td {{ font-weight: 600; }}
     .num {{ text-align: right; white-space: nowrap; }}
     .formular {{ display: grid; gap: 0.75rem; max-width: 28rem; }}
     .formular label {{ display: grid; gap: 0.25rem; font-size: 0.9rem; }}
@@ -694,6 +827,7 @@ fn rendera_sida(rubrik: &str, innehall: &str, kontext: &AnropKontext) -> String 
       background: var(--bg);
       color: var(--fg);
     }}
+    input.kort-tal {{ width: 6.5rem; text-align: right; }}
     button {{ cursor: pointer; }}
     button.fara {{ color: var(--danger); }}
     form.inline {{ display: inline; }}
@@ -705,6 +839,10 @@ fn rendera_sida(rubrik: &str, innehall: &str, kontext: &AnropKontext) -> String 
     <h1>{rubrik}</h1>
     <p class="meta">Grundbok Lön {version}</p>
     {anvandare_rad}
+    <nav>
+      <a href="{bas}/">Anställda</a>
+      <a href="{bas}/korningar">Lönekörningar</a>
+    </nav>
     {innehall}
   </main>
 </body>
@@ -712,6 +850,434 @@ fn rendera_sida(rubrik: &str, innehall: &str, kontext: &AnropKontext) -> String 
 "#,
         rubrik = escapa_html(rubrik),
     )
+}
+
+// ---------------------------------------------------------------------------
+// HTML-gränssnitt för lönekörningar
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct NyKorningFormular {
+    ar: String,
+    manad: String,
+    #[serde(default)]
+    utbetalningsdag: String,
+}
+
+#[derive(Deserialize)]
+struct RadFormular {
+    brutto_kr: String,
+    skatt_kr: String,
+}
+
+async fn korningar_sida(State(tillstand): State<AppTillstand>, headers: HeaderMap) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, true) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    rendera_korningar_sida(&tillstand, &anrop, None, StatusCode::OK)
+}
+
+async fn form_skapa_korning(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Form(f): Form<NyKorningFormular>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, true) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let ar: i32 = match f.ar.trim().parse() {
+        Ok(v) => v,
+        Err(_) => {
+            return rendera_korningar_sida(
+                &tillstand,
+                &anrop,
+                Some("Ogiltigt år"),
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    };
+    let manad: u32 = match f.manad.trim().parse() {
+        Ok(v) => v,
+        Err(_) => {
+            return rendera_korningar_sida(
+                &tillstand,
+                &anrop,
+                Some("Ogiltig månad"),
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    };
+    let utbetalningsdag = if f.utbetalningsdag.trim().is_empty() {
+        None
+    } else {
+        Some(f.utbetalningsdag.trim().to_string())
+    };
+    match tillstand.db.skapa_lonekorning(
+        anrop.foretag_id,
+        &NyLonekorning {
+            ar,
+            manad,
+            utbetalningsdag,
+        },
+    ) {
+        Ok(k) => Redirect::to(&format!("/korningar/{}", k.korning.id)).into_response(),
+        Err(e) => {
+            let status = match e {
+                AnstalldFel::Konflikt(_) => StatusCode::CONFLICT,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            rendera_korningar_sida(&tillstand, &anrop, Some(&e.to_string()), status)
+        }
+    }
+}
+
+async fn visa_korning_sida(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, true) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let korning = match tillstand.db.hamta_lonekorning(anrop.foretag_id, id) {
+        Ok(Some(k)) => k,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    rendera_korning_detalj(&anrop, &korning, None, StatusCode::OK)
+}
+
+async fn form_uppdatera_rad(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path((id, rad_id)): Path<(i64, i64)>,
+    Form(f): Form<RadFormular>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, true) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let brutto_kr: i64 = match f.brutto_kr.trim().replace(' ', "").parse() {
+        Ok(v) => v,
+        Err(_) => {
+            return visa_korning_med_fel(
+                &tillstand,
+                &anrop,
+                id,
+                "Bruttolön måste anges i hela kronor",
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    };
+    let skatt_kr: i64 = match f.skatt_kr.trim().replace(' ', "").parse() {
+        Ok(v) => v,
+        Err(_) => {
+            return visa_korning_med_fel(
+                &tillstand,
+                &anrop,
+                id,
+                "Skatteavdrag måste anges i hela kronor",
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    };
+    match tillstand.db.uppdatera_lonekorning_rad(
+        anrop.foretag_id,
+        id,
+        rad_id,
+        &UppdateraRadInmatning {
+            brutto_kr,
+            skatt_kr,
+        },
+    ) {
+        Ok(_) => Redirect::to(&format!("/korningar/{id}")).into_response(),
+        Err(e) => {
+            let status = match e {
+                AnstalldFel::Konflikt(_) => StatusCode::CONFLICT,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            visa_korning_med_fel(&tillstand, &anrop, id, &e.to_string(), status)
+        }
+    }
+}
+
+async fn form_granska_korning(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, true) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.markera_granskad(anrop.foretag_id, id) {
+        Ok(_) => Redirect::to(&format!("/korningar/{id}")).into_response(),
+        Err(e) => visa_korning_med_fel(&tillstand, &anrop, id, &e.to_string(), StatusCode::CONFLICT),
+    }
+}
+
+async fn form_aterga_utkast(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, true) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.aterga_till_utkast(anrop.foretag_id, id) {
+        Ok(_) => Redirect::to(&format!("/korningar/{id}")).into_response(),
+        Err(e) => visa_korning_med_fel(&tillstand, &anrop, id, &e.to_string(), StatusCode::CONFLICT),
+    }
+}
+
+async fn form_ta_bort_korning(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, true) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.ta_bort_lonekorning(anrop.foretag_id, id) {
+        Ok(()) => Redirect::to("/korningar").into_response(),
+        Err(e) => visa_korning_med_fel(&tillstand, &anrop, id, &e.to_string(), StatusCode::CONFLICT),
+    }
+}
+
+fn visa_korning_med_fel(
+    tillstand: &AppTillstand,
+    anrop: &BehorigtAnrop,
+    id: i64,
+    fel: &str,
+    status: StatusCode,
+) -> Response {
+    match tillstand.db.hamta_lonekorning(anrop.foretag_id, id) {
+        Ok(Some(k)) => rendera_korning_detalj(anrop, &k, Some(fel), status),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn rendera_korningar_sida(
+    tillstand: &AppTillstand,
+    anrop: &BehorigtAnrop,
+    felmeddelande: Option<&str>,
+    status: StatusCode,
+) -> Response {
+    let bas = escapa_html(&anrop.kontext.bas_sokvag);
+    let korningar = match tillstand.db.lista_lonekorningar(anrop.foretag_id) {
+        Ok(lista) => lista,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let fel_html = felmeddelande
+        .map(|f| format!("<p class=\"fel\">{}</p>", escapa_html(f)))
+        .unwrap_or_default();
+
+    let lista_html = if korningar.is_empty() {
+        "<p class=\"meta\">Inga lönekörningar skapade ännu.</p>".to_string()
+    } else {
+        let mut rader = String::new();
+        for k in &korningar {
+            let period = format!("{:04}-{:02}", k.korning.ar, k.korning.manad);
+            let status_text = if k.korning.rattad {
+                "Rättad"
+            } else {
+                k.korning.status.etikett()
+            };
+            rader.push_str(&format!(
+                "<tr>
+                   <td><a href=\"{bas}/korningar/{id}\">{period}</a></td>
+                   <td>{utb}</td>
+                   <td>{status_text}</td>
+                   <td class=\"num\">{antal}</td>
+                   <td class=\"num\">{brutto} kr</td>
+                   <td class=\"num\">{avgift} kr</td>
+                   <td class=\"num\">{netto} kr</td>
+                 </tr>",
+                id = k.korning.id,
+                utb = escapa_html(&k.korning.utbetalningsdag),
+                antal = k.rader.len(),
+                brutto = k.summa_brutto_ore / 100,
+                avgift = k.summa_arbetsgivaravgift_ore / 100,
+                netto = k.summa_netto_ore / 100,
+            ));
+        }
+        format!(
+            "<table>
+               <thead>
+                 <tr>
+                   <th>Period</th>
+                   <th>Utbetalningsdag</th>
+                   <th>Status</th>
+                   <th class=\"num\">Anställda</th>
+                   <th class=\"num\">Bruttolön</th>
+                   <th class=\"num\">Arbetsgivaravgift</th>
+                   <th class=\"num\">Nettolön</th>
+                 </tr>
+               </thead>
+               <tbody>{rader}</tbody>
+             </table>"
+        )
+    };
+
+    let kropp = format!(
+        r#"{fel_html}
+        <section class="kort">
+          <h2>Lönekörningar</h2>
+          {lista_html}
+        </section>
+        <section class="kort">
+          <h2>Ny månatlig lönekörning</h2>
+          <form method="post" action="{bas}/korningar" class="formular">
+            <label>År
+              <input type="number" name="ar" required min="2026" max="2100" value="2026">
+            </label>
+            <label>Månad (1–12)
+              <input type="number" name="manad" required min="1" max="12" value="1">
+            </label>
+            <label>Utbetalningsdag (valfri, annars den 25:e)
+              <input type="date" name="utbetalningsdag">
+            </label>
+            <div>
+              <button type="submit">Skapa utkast</button>
+            </div>
+          </form>
+        </section>"#
+    );
+
+    (
+        status,
+        Html(rendera_sida("Lönekörningar", &kropp, &anrop.kontext)),
+    )
+        .into_response()
+}
+
+fn rendera_korning_detalj(
+    anrop: &BehorigtAnrop,
+    k: &LonekorningMedRader,
+    felmeddelande: Option<&str>,
+    status: StatusCode,
+) -> Response {
+    let bas = escapa_html(&anrop.kontext.bas_sokvag);
+    let fel_html = felmeddelande
+        .map(|f| format!("<p class=\"fel\">{}</p>", escapa_html(f)))
+        .unwrap_or_default();
+    let period = format!("{:04}-{:02}", k.korning.ar, k.korning.manad);
+    let ar_utkast = k.korning.status == KorningStatus::Utkast;
+
+    let mut rader_html = String::new();
+    for r in &k.rader {
+        let namn = escapa_html(&r.anstalld_namn);
+        let avgift_text = escapa_html(&r.avgift_text);
+        if ar_utkast {
+            rader_html.push_str(&format!(
+                "<tr>
+                   <td>{namn}</td>
+                   <td>{konto}</td>
+                   <td class=\"num\" colspan=\"2\">
+                     <form method=\"post\" action=\"{bas}/korningar/{kid}/rader/{rid}\" class=\"atgarder\">
+                       <input class=\"kort-tal\" type=\"number\" name=\"brutto_kr\" value=\"{brutto}\" min=\"0\" step=\"1\" aria-label=\"Bruttolön\">
+                       <input class=\"kort-tal\" type=\"number\" name=\"skatt_kr\" value=\"{skatt}\" min=\"0\" step=\"1\" aria-label=\"Skatteavdrag\">
+                       <button type=\"submit\">Spara</button>
+                     </form>
+                   </td>
+                   <td class=\"num\">{avgift} kr<div class=\"meta\">{avgift_text}</div></td>
+                   <td class=\"num\">{netto} kr</td>
+                 </tr>",
+                konto = r.lonekonto,
+                kid = k.korning.id,
+                rid = r.id,
+                brutto = r.brutto_ore / 100,
+                skatt = r.skatt_ore / 100,
+                avgift = r.arbetsgivaravgift_ore / 100,
+                netto = r.netto_ore / 100,
+            ));
+        } else {
+            rader_html.push_str(&format!(
+                "<tr>
+                   <td>{namn}</td>
+                   <td>{konto}</td>
+                   <td class=\"num\">{brutto} kr</td>
+                   <td class=\"num\">{skatt} kr</td>
+                   <td class=\"num\">{avgift} kr<div class=\"meta\">{avgift_text}</div></td>
+                   <td class=\"num\">{netto} kr</td>
+                 </tr>",
+                konto = r.lonekonto,
+                brutto = r.brutto_ore / 100,
+                skatt = r.skatt_ore / 100,
+                avgift = r.arbetsgivaravgift_ore / 100,
+                netto = r.netto_ore / 100,
+            ));
+        }
+    }
+
+    let knappar = match k.korning.status {
+        KorningStatus::Utkast => format!(
+            "<div class=\"atgarder\">
+               <form method=\"post\" action=\"{bas}/korningar/{id}/granska\" class=\"inline\"><button type=\"submit\">Markera som granskad</button></form>
+               <form method=\"post\" action=\"{bas}/korningar/{id}/ta-bort\" class=\"inline\"><button type=\"submit\" class=\"fara\">Ta bort utkast</button></form>
+             </div>",
+            id = k.korning.id,
+        ),
+        KorningStatus::Granskad => format!(
+            "<div class=\"atgarder\">
+               <form method=\"post\" action=\"{bas}/korningar/{id}/utkast\" class=\"inline\"><button type=\"submit\">Tillbaka till utkast</button></form>
+             </div>",
+            id = k.korning.id,
+        ),
+        KorningStatus::Bokford => "<p class=\"meta\">Körningen är bokförd och låst.</p>".to_string(),
+    };
+
+    let kropp = format!(
+        r#"{fel_html}
+        <section class="kort">
+          <h2>Lönekörning {period} ({status_etikett})</h2>
+          <p class="meta">Utbetalningsdag: {utb}</p>
+          <table>
+            <thead>
+              <tr>
+                <th>Anställd</th>
+                <th>Konto</th>
+                <th class="num">Bruttolön</th>
+                <th class="num">Skatteavdrag</th>
+                <th class="num">Arbetsgivaravgift</th>
+                <th class="num">Nettolön</th>
+              </tr>
+            </thead>
+            <tbody>{rader_html}</tbody>
+            <tfoot>
+              <tr>
+                <td colspan="2">Summa</td>
+                <td class="num">{s_brutto} kr</td>
+                <td class="num">{s_skatt} kr</td>
+                <td class="num">{s_avgift} kr</td>
+                <td class="num">{s_netto} kr</td>
+              </tr>
+            </tfoot>
+          </table>
+          <div style="margin-top: 1rem;">{knappar}</div>
+        </section>"#,
+        status_etikett = k.korning.status.etikett(),
+        utb = escapa_html(&k.korning.utbetalningsdag),
+        s_brutto = k.summa_brutto_ore / 100,
+        s_skatt = k.summa_skatt_ore / 100,
+        s_avgift = k.summa_arbetsgivaravgift_ore / 100,
+        s_netto = k.summa_netto_ore / 100,
+    );
+
+    (
+        status,
+        Html(rendera_sida(
+            &format!("Lönekörning {period}"),
+            &kropp,
+            &anrop.kontext,
+        )),
+    )
+        .into_response()
 }
 
 #[derive(Serialize)]
@@ -1009,6 +1575,6 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&kropp).unwrap();
         assert_eq!(json["status"], "ok");
         assert_eq!(json["namn"], "lon");
-        assert_eq!(json["schema_version"], 2);
+        assert_eq!(json["schema_version"], 3);
     }
 }
