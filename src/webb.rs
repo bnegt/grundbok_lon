@@ -16,6 +16,7 @@ use crate::bokforing::{
 use crate::lonekorning::{
     KorningStatus, LonekorningMedRader, NyLonekorning, UppdateraRadInmatning,
 };
+use crate::pdf::{alla_lonebesked_pdf, lonebesked_pdf};
 use crate::protokoll::{hemlighet_stammer, AnropKontext};
 use crate::AppTillstand;
 
@@ -37,6 +38,11 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         .route("/korningar/{id}/bokfor", post(form_bokfor_korning))
         .route("/korningar/{id}/skatt", post(form_overfor_skatt))
         .route("/korningar/{id}/synka", post(form_synka_korning))
+        .route("/korningar/{id}/lonebesked/pdf", get(ladda_ner_alla_lonebesked))
+        .route(
+            "/korningar/{id}/lonebesked/{rad_id}/pdf",
+            get(ladda_ner_ett_lonebesked),
+        )
         .route("/korningar/{id}/ta-bort", post(form_ta_bort_korning))
         .route(
             "/api/anstallda",
@@ -1471,6 +1477,74 @@ async fn form_synka_korning(
     Redirect::to(&format!("/korningar/{id}")).into_response()
 }
 
+async fn ladda_ner_alla_lonebesked(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let klient = GrundbokKlient::ny(&tillstand.konfig.grundbok_url, &tillstand.konfig.token);
+    let (arbetsgivare, orgnr) = klient.hamta_foretag_info(anrop.foretag_id).await;
+    let besked = match tillstand
+        .db
+        .bygg_lonebesked(anrop.foretag_id, id, &arbetsgivare, &orgnr)
+    {
+        Ok(b) => b,
+        Err(e) => return fel_till_api_svar(e),
+    };
+    let poster: Vec<_> = besked.into_iter().map(|(_, d)| d).collect();
+    let filnamn = poster
+        .first()
+        .map(|p| format!("lonebesked-{:04}-{:02}.pdf", p.ar, p.manad))
+        .unwrap_or_else(|| format!("lonebesked-{id}.pdf"));
+    let pdf = alla_lonebesked_pdf(&poster);
+    pdf_svar(&filnamn, pdf)
+}
+
+async fn ladda_ner_ett_lonebesked(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path((id, rad_id)): Path<(i64, i64)>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let klient = GrundbokKlient::ny(&tillstand.konfig.grundbok_url, &tillstand.konfig.token);
+    let (arbetsgivare, orgnr) = klient.hamta_foretag_info(anrop.foretag_id).await;
+    let besked = match tillstand
+        .db
+        .bygg_lonebesked(anrop.foretag_id, id, &arbetsgivare, &orgnr)
+    {
+        Ok(b) => b,
+        Err(e) => return fel_till_api_svar(e),
+    };
+    let Some((_, data)) = besked.into_iter().find(|(rid, _)| *rid == rad_id) else {
+        return fel_till_api_svar(AnstalldFel::HittadesInte);
+    };
+    let filnamn = format!("lonebesked-{:04}-{:02}-rad-{rad_id}.pdf", data.ar, data.manad);
+    let pdf = lonebesked_pdf(&data);
+    pdf_svar(&filnamn, pdf)
+}
+
+fn pdf_svar(filnamn: &str, bytes: Vec<u8>) -> Response {
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "application/pdf".to_string()),
+            (
+                "content-disposition",
+                format!("attachment; filename=\"{filnamn}\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 fn visa_korning_med_fel(
     tillstand: &AppTillstand,
     anrop: &BehorigtAnrop,
@@ -1619,9 +1693,18 @@ fn rendera_korning_detalj(
                 netto = r.netto_ore / 100,
             ));
         } else {
+            let pdf_lank = if k.korning.status == KorningStatus::Bokford {
+                format!(
+                    " <a href=\"{bas}/korningar/{kid}/lonebesked/{rid}/pdf\">Lönebesked PDF</a>",
+                    kid = k.korning.id,
+                    rid = r.id
+                )
+            } else {
+                String::new()
+            };
             rader_html.push_str(&format!(
                 "<tr>
-                   <td>{namn}</td>
+                   <td>{namn}{pdf_lank}</td>
                    <td>{konto}</td>
                    <td class=\"num\">{brutto} kr</td>
                    <td class=\"num\">{skatt} kr</td>
@@ -1690,7 +1773,11 @@ fn rendera_korning_detalj(
                     utb = escapa_html(&k.korning.utbetalningsdag),
                 )
             };
-            format!("<p class=\"meta\">{ver_info}</p><div class=\"atgarder\">{rattad_info}</div>{skatt_del}")
+            let alla_pdf = format!(
+                "<a href=\"{bas}/korningar/{id}/lonebesked/pdf\">Ladda ner alla lönebesked (PDF)</a>",
+                id = k.korning.id
+            );
+            format!("<p class=\"meta\">{ver_info}</p><div class=\"atgarder\">{alla_pdf} {rattad_info}</div>{skatt_del}")
         }
     };
 
