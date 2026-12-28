@@ -5,6 +5,7 @@ pub mod avgift;
 pub mod bokforing;
 pub mod db;
 pub mod lonekorning;
+pub mod pdf;
 pub mod personnummer;
 pub mod protokoll;
 pub mod webb;

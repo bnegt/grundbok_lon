@@ -311,6 +311,30 @@ impl GrundbokKlient {
         });
         Ok(rattad)
     }
+
+    /// Hämtar företagsnamn och organisationsnummer från Grundbok (med trygg reserv om anropet misslyckas).
+    pub async fn hamta_foretag_info(&self, foretag_id: i64) -> (String, String) {
+        let url = format!("{}/api/v1/companies/{foretag_id}", self.bas_url);
+        if let Ok(svar) = self.klient.get(&url).bearer_auth(&self.token).send().await {
+            if let Ok(json) = tolka_svar(svar).await {
+                let namn = json
+                    .get("namn")
+                    .or_else(|| json.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("Företag #{foretag_id}"));
+                let orgnr = json
+                    .get("orgnr")
+                    .or_else(|| json.get("org_nr"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                return (namn, orgnr);
+            }
+        }
+        (format!("Företag #{foretag_id}"), String::new())
+    }
 }
 
 async fn tolka_svar(svar: reqwest::Response) -> Result<serde_json::Value, BokforingFel> {

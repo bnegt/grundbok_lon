@@ -671,6 +671,83 @@ impl Db {
         self.hamta_lonekorning(foretag_id, korning_id)?
             .ok_or(AnstalldFel::HittadesInte)
     }
+
+    /// Summerar bokförd, ej rättad bruttolön, skatt och nettolön för en anställd hittills under året
+    /// (t.o.m. angiven månad). Rättade månader räknas inte med.
+    pub fn ackumulerat_for_anstalld(
+        &self,
+        foretag_id: i64,
+        anstalld_id: i64,
+        ar: i32,
+        tom_manad: u32,
+    ) -> Result<(i64, i64, i64), AnstalldFel> {
+        self.med_anslutning(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(SUM(r.brutto_ore), 0),
+                        COALESCE(SUM(r.skatt_ore), 0),
+                        COALESCE(SUM(r.netto_ore), 0)
+                 FROM lonekorning_rader r
+                 JOIN lonekorningar k ON k.id = r.korning_id
+                 WHERE k.foretag_id = ?1
+                   AND r.anstalld_id = ?2
+                   AND k.ar = ?3
+                   AND k.manad <= ?4
+                   AND k.status = 'bokford'
+                   AND k.rattad = 0",
+                params![foretag_id, anstalld_id, ar, tom_manad as i64],
+                |rad| Ok((rad.get(0)?, rad.get(1)?, rad.get(2)?)),
+            )
+            .map_err(|e| AnstalldFel::Databas(e.to_string()))
+        })
+    }
+
+    /// Bygger underlag för lönebesked för alla anställda i en bokförd lönekörning.
+    /// Nekar om körningen inte är bokförd.
+    pub fn bygg_lonebesked(
+        &self,
+        foretag_id: i64,
+        korning_id: i64,
+        arbetsgivare: &str,
+        orgnr: &str,
+    ) -> Result<Vec<(i64, crate::pdf::LonebeskedData)>, AnstalldFel> {
+        let k = self
+            .hamta_lonekorning(foretag_id, korning_id)?
+            .ok_or(AnstalldFel::HittadesInte)?;
+        if k.korning.status != KorningStatus::Bokford {
+            return Err(AnstalldFel::Konflikt(
+                "Lönebesked skapas först när körningen är bokförd".into(),
+            ));
+        }
+        let mut lista = Vec::with_capacity(k.rader.len());
+        for rad in &k.rader {
+            let (ack_brutto, ack_skatt, ack_netto) = self.ackumulerat_for_anstalld(
+                foretag_id,
+                rad.anstalld_id,
+                k.korning.ar,
+                k.korning.manad,
+            )?;
+            lista.push((
+                rad.id,
+                crate::pdf::LonebeskedData {
+                    arbetsgivare: arbetsgivare.to_string(),
+                    orgnr: orgnr.to_string(),
+                    ar: k.korning.ar,
+                    manad: k.korning.manad,
+                    utbetalningsdag: k.korning.utbetalningsdag.clone(),
+                    anstalld_namn: rad.anstalld_namn.clone(),
+                    brutto_ore: rad.brutto_ore,
+                    skatt_ore: rad.skatt_ore,
+                    netto_ore: rad.netto_ore,
+                    arbetsgivaravgift_ore: rad.arbetsgivaravgift_ore,
+                    avgift_text: rad.avgift_text.clone(),
+                    ack_brutto_ore: ack_brutto,
+                    ack_skatt_ore: ack_skatt,
+                    ack_netto_ore: ack_netto,
+                },
+            ));
+        }
+        Ok(lista)
+    }
 }
 
 fn sammanstall_korning(korning: Lonekorning, rader: Vec<LonekorningRad>) -> LonekorningMedRader {
@@ -875,5 +952,99 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, AnstalldFel::Validering(_)));
+    }
+
+    #[test]
+    fn lonebesked_kraver_bokford_oforandrat_och_korrekta_arssummor_efter_rattelse() {
+        let db = Db::i_minnet().unwrap();
+        let a_id = lagg_till(&db, 1, "Åsa Ängström", "19850101-1236", 40_000, 11_000);
+
+        // Januari: bokförs med 40 000 kr
+        let jan = db
+            .skapa_lonekorning(
+                1,
+                &NyLonekorning {
+                    ar: 2026,
+                    manad: 1,
+                    utbetalningsdag: None,
+                },
+            )
+            .unwrap();
+        // Nekas innan körningen är bokförd
+        assert!(matches!(
+            db.bygg_lonebesked(1, jan.korning.id, "Test AB", "556123-4567")
+                .unwrap_err(),
+            AnstalldFel::Konflikt(_)
+        ));
+        db.markera_granskad(1, jan.korning.id).unwrap();
+        db.markera_bokford(1, jan.korning.id, Some(1), Some("A1"))
+            .unwrap();
+
+        // Februari försök 1: bokförs felaktigt med 40 000 kr, sedan rättas den!
+        let feb_fel = db
+            .skapa_lonekorning(
+                1,
+                &NyLonekorning {
+                    ar: 2026,
+                    manad: 2,
+                    utbetalningsdag: None,
+                },
+            )
+            .unwrap();
+        db.markera_granskad(1, feb_fel.korning.id).unwrap();
+        db.markera_bokford(1, feb_fel.korning.id, Some(2), Some("A2"))
+            .unwrap();
+        db.markera_rattad(1, feb_fel.korning.id).unwrap();
+
+        // Februari försök 2 (ny körning efter rättelse): 45 000 kr, skatt 12 000 kr
+        let feb_ratt = db
+            .skapa_lonekorning(
+                1,
+                &NyLonekorning {
+                    ar: 2026,
+                    manad: 2,
+                    utbetalningsdag: None,
+                },
+            )
+            .unwrap();
+        db.uppdatera_lonekorning_rad(
+            1,
+            feb_ratt.korning.id,
+            feb_ratt.rader[0].id,
+            &UppdateraRadInmatning {
+                brutto_kr: 45_000,
+                skatt_kr: 12_000,
+            },
+        )
+        .unwrap();
+        db.markera_granskad(1, feb_ratt.korning.id).unwrap();
+        db.markera_bokford(1, feb_ratt.korning.id, Some(3), Some("A3"))
+            .unwrap();
+
+        // Ändra den anställdes namn och lön EFTER bokföring -> befintliga lönebesked ska inte ändras!
+        db.uppdatera_anstalld(
+            1,
+            a_id,
+            &AnstalldInmatning {
+                namn: "Nytt Namn".into(),
+                personnummer: "19850101-1236".into(),
+                manadslon_kr: 99_000,
+                skatteavdrag_kr: 30_000,
+                lonekonto: 7210,
+            },
+        )
+        .unwrap();
+
+        let besked_feb = db
+            .bygg_lonebesked(1, feb_ratt.korning.id, "Åkersberga AB", "556123-4567")
+            .unwrap();
+        assert_eq!(besked_feb.len(), 1);
+        let (_, b) = &besked_feb[0];
+        assert_eq!(b.anstalld_namn, "Åsa Ängström");
+        assert_eq!(b.brutto_ore, 4_500_000);
+        // Ackumulerat = Jan (40 000) + Feb rätt (45 000) = 85 000 kr (rättad feb 40 000 räknas INTE med!)
+        assert_eq!(b.ack_brutto_ore, 8_500_000);
+        assert_eq!(b.ack_skatt_ore, 2_300_000);
+        assert_eq!(b.ack_netto_ore, 6_200_000);
     }
 }
