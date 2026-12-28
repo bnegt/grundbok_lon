@@ -9,6 +9,10 @@ use axum::{Form, Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::anstalld::{Anstalld, AnstalldFel, AnstalldInmatning};
+use crate::bokforing::{
+    bygg_loneverifikation, bygg_skatteoverforing, idempotency_key_lon, idempotency_key_skatt,
+    BokforingFel, GrundbokKlient, KONTO_BANK_STANDARD,
+};
 use crate::lonekorning::{
     KorningStatus, LonekorningMedRader, NyLonekorning, UppdateraRadInmatning,
 };
@@ -30,6 +34,9 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         .route("/korningar/{id}/rader/{rad_id}", post(form_uppdatera_rad))
         .route("/korningar/{id}/granska", post(form_granska_korning))
         .route("/korningar/{id}/utkast", post(form_aterga_utkast))
+        .route("/korningar/{id}/bokfor", post(form_bokfor_korning))
+        .route("/korningar/{id}/skatt", post(form_overfor_skatt))
+        .route("/korningar/{id}/synka", post(form_synka_korning))
         .route("/korningar/{id}/ta-bort", post(form_ta_bort_korning))
         .route(
             "/api/anstallda",
@@ -53,6 +60,10 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         .route("/api/korningar/{id}/rader/{rad_id}", put(api_uppdatera_rad))
         .route("/api/korningar/{id}/granska", post(api_granska_korning))
         .route("/api/korningar/{id}/utkast", post(api_aterga_utkast))
+        .route("/api/korningar/{id}/provkor", post(api_provkor_korning))
+        .route("/api/korningar/{id}/bokfor", post(api_bokfor_korning))
+        .route("/api/korningar/{id}/skatt", post(api_overfor_skatt))
+        .route("/api/korningar/{id}/synka", post(api_synka_korning))
         .route("/health", get(halsa))
         .layer(middleware::from_fn_with_state(
             tillstand.clone(),
@@ -347,6 +358,227 @@ async fn api_ta_bort_korning(
     match tillstand.db.ta_bort_lonekorning(anrop.foretag_id, id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => fel_till_api_svar(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct BokforInmatning {
+    #[serde(default)]
+    bankkonto: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct SkattInmatning {
+    datum: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn bokforing_fel_till_svar(fel: BokforingFel) -> Response {
+    let status = match fel {
+        BokforingFel::Regel(_) => StatusCode::BAD_REQUEST,
+        BokforingFel::Behorighet(_) => StatusCode::FORBIDDEN,
+        BokforingFel::Natverk(_) => StatusCode::BAD_GATEWAY,
+    };
+    (status, Json(serde_json::json!({ "fel": fel.to_string() }))).into_response()
+}
+
+async fn api_provkor_korning(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    body: Option<Json<BokforInmatning>>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(biljett) = anrop.kontext.biljett.as_deref() else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "fel": "Användarbiljett saknas för anrop till Grundbok" })),
+        )
+            .into_response();
+    };
+    let korning = match tillstand.db.hamta_lonekorning(anrop.foretag_id, id) {
+        Ok(Some(k)) => k,
+        Ok(None) => return fel_till_api_svar(AnstalldFel::HittadesInte),
+        Err(e) => return fel_till_api_svar(e),
+    };
+    let bankkonto = body
+        .and_then(|b| b.0.bankkonto)
+        .unwrap_or(KONTO_BANK_STANDARD);
+    let utkast = match bygg_loneverifikation(&korning, bankkonto) {
+        Ok(u) => u,
+        Err(e) => return fel_till_api_svar(e),
+    };
+    let klient = GrundbokKlient::ny(&tillstand.konfig.grundbok_url, &tillstand.konfig.token);
+    match klient
+        .provkor_verifikation(anrop.foretag_id, biljett, &utkast)
+        .await
+    {
+        Ok(svar) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "utkast": utkast,
+                "grundbok": svar,
+            })),
+        )
+            .into_response(),
+        Err(e) => bokforing_fel_till_svar(e),
+    }
+}
+
+async fn api_bokfor_korning(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    body: Option<Json<BokforInmatning>>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(biljett) = anrop.kontext.biljett.as_deref() else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "fel": "Användarbiljett saknas för anrop till Grundbok" })),
+        )
+            .into_response();
+    };
+    let korning = match tillstand.db.hamta_lonekorning(anrop.foretag_id, id) {
+        Ok(Some(k)) => k,
+        Ok(None) => return fel_till_api_svar(AnstalldFel::HittadesInte),
+        Err(e) => return fel_till_api_svar(e),
+    };
+    if korning.korning.status == KorningStatus::Bokford {
+        return (StatusCode::OK, Json(korning)).into_response();
+    }
+    if korning.korning.status != KorningStatus::Granskad {
+        return fel_till_api_svar(AnstalldFel::Konflikt(
+            "Körningen måste granskas innan den kan bokföras".into(),
+        ));
+    }
+    let bankkonto = body
+        .and_then(|b| b.0.bankkonto)
+        .unwrap_or(KONTO_BANK_STANDARD);
+    let utkast = match bygg_loneverifikation(&korning, bankkonto) {
+        Ok(u) => u,
+        Err(e) => return fel_till_api_svar(e),
+    };
+    let klient = GrundbokKlient::ny(&tillstand.konfig.grundbok_url, &tillstand.konfig.token);
+    let nyckel = idempotency_key_lon(korning.korning.id);
+    let ver = match klient
+        .bokfor_verifikation(anrop.foretag_id, biljett, &nyckel, &utkast)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return bokforing_fel_till_svar(e),
+    };
+    match tillstand
+        .db
+        .markera_bokford(anrop.foretag_id, id, Some(ver.id), Some(&ver.nummer))
+    {
+        Ok(uppdaterad) => (StatusCode::OK, Json(uppdaterad)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_overfor_skatt(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(inmatning): Json<SkattInmatning>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(biljett) = anrop.kontext.biljett.as_deref() else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "fel": "Användarbiljett saknas för anrop till Grundbok" })),
+        )
+            .into_response();
+    };
+    let korning = match tillstand.db.hamta_lonekorning(anrop.foretag_id, id) {
+        Ok(Some(k)) => k,
+        Ok(None) => return fel_till_api_svar(AnstalldFel::HittadesInte),
+        Err(e) => return fel_till_api_svar(e),
+    };
+    if korning.korning.status != KorningStatus::Bokford {
+        return fel_till_api_svar(AnstalldFel::Konflikt(
+            "Lönekörningen måste vara bokförd innan skatt och avgifter förs över till 1630".into(),
+        ));
+    }
+    if !inmatning.dry_run && korning.korning.skatt_verifikation_id.is_some() {
+        return fel_till_api_svar(AnstalldFel::Konflikt(
+            "Skatt och arbetsgivaravgifter är redan överförda till 1630".into(),
+        ));
+    }
+    let utkast = match bygg_skatteoverforing(&korning, &inmatning.datum) {
+        Ok(u) => u,
+        Err(e) => return fel_till_api_svar(e),
+    };
+    let klient = GrundbokKlient::ny(&tillstand.konfig.grundbok_url, &tillstand.konfig.token);
+    if inmatning.dry_run {
+        return match klient
+            .provkor_verifikation(anrop.foretag_id, biljett, &utkast)
+            .await
+        {
+            Ok(svar) => (
+                StatusCode::OK,
+                Json(serde_json::json!({ "utkast": utkast, "grundbok": svar })),
+            )
+                .into_response(),
+            Err(e) => bokforing_fel_till_svar(e),
+        };
+    }
+    let nyckel = idempotency_key_skatt(korning.korning.id);
+    let ver = match klient
+        .bokfor_verifikation(anrop.foretag_id, biljett, &nyckel, &utkast)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return bokforing_fel_till_svar(e),
+    };
+    match tillstand
+        .db
+        .markera_skatt_overford(anrop.foretag_id, id, ver.id)
+    {
+        Ok(uppdaterad) => (StatusCode::OK, Json(uppdaterad)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_synka_korning(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let korning = match tillstand.db.hamta_lonekorning(anrop.foretag_id, id) {
+        Ok(Some(k)) => k,
+        Ok(None) => return fel_till_api_svar(AnstalldFel::HittadesInte),
+        Err(e) => return fel_till_api_svar(e),
+    };
+    let Some(ver_id) = korning.korning.verifikation_id else {
+        return (StatusCode::OK, Json(korning)).into_response();
+    };
+    if korning.korning.rattad {
+        return (StatusCode::OK, Json(korning)).into_response();
+    }
+    let klient = GrundbokKlient::ny(&tillstand.konfig.grundbok_url, &tillstand.konfig.token);
+    match klient.ar_verifikation_rattad(anrop.foretag_id, ver_id).await {
+        Ok(true) => match tillstand.db.markera_rattad(anrop.foretag_id, id) {
+            Ok(uppdaterad) => (StatusCode::OK, Json(uppdaterad)).into_response(),
+            Err(e) => fel_till_api_svar(e),
+        },
+        Ok(false) => (StatusCode::OK, Json(korning)).into_response(),
+        Err(e) => bokforing_fel_till_svar(e),
     }
 }
 
@@ -1049,6 +1281,196 @@ async fn form_ta_bort_korning(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct BokforFormular {
+    #[serde(default)]
+    bankkonto: String,
+}
+
+#[derive(Deserialize)]
+struct SkattFormular {
+    datum: String,
+}
+
+async fn form_bokfor_korning(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<BokforFormular>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, true) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(biljett) = anrop.kontext.biljett.as_deref() else {
+        return visa_korning_med_fel(
+            &tillstand,
+            &anrop,
+            id,
+            "Användarbiljett saknas för anrop till Grundbok",
+            StatusCode::FORBIDDEN,
+        );
+    };
+    let bankkonto = if f.bankkonto.trim().is_empty() {
+        KONTO_BANK_STANDARD
+    } else {
+        match f.bankkonto.trim().parse::<u16>() {
+            Ok(k) => k,
+            Err(_) => {
+                return visa_korning_med_fel(
+                    &tillstand,
+                    &anrop,
+                    id,
+                    "Ogiltigt bankkonto",
+                    StatusCode::BAD_REQUEST,
+                );
+            }
+        }
+    };
+    let korning = match tillstand.db.hamta_lonekorning(anrop.foretag_id, id) {
+        Ok(Some(k)) => k,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let utkast = match bygg_loneverifikation(&korning, bankkonto) {
+        Ok(u) => u,
+        Err(e) => {
+            return visa_korning_med_fel(
+                &tillstand,
+                &anrop,
+                id,
+                &e.to_string(),
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    };
+    let klient = GrundbokKlient::ny(&tillstand.konfig.grundbok_url, &tillstand.konfig.token);
+    // Provkör först så att Grundbok validerar konton och period innan bokföring.
+    if let Err(e) = klient
+        .provkor_verifikation(anrop.foretag_id, biljett, &utkast)
+        .await
+    {
+        return visa_korning_med_fel(&tillstand, &anrop, id, &e.to_string(), StatusCode::BAD_REQUEST);
+    }
+    let nyckel = idempotency_key_lon(korning.korning.id);
+    let ver = match klient
+        .bokfor_verifikation(anrop.foretag_id, biljett, &nyckel, &utkast)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return visa_korning_med_fel(
+                &tillstand,
+                &anrop,
+                id,
+                &e.to_string(),
+                StatusCode::BAD_GATEWAY,
+            );
+        }
+    };
+    match tillstand
+        .db
+        .markera_bokford(anrop.foretag_id, id, Some(ver.id), Some(&ver.nummer))
+    {
+        Ok(_) => Redirect::to(&format!("/korningar/{id}")).into_response(),
+        Err(e) => visa_korning_med_fel(&tillstand, &anrop, id, &e.to_string(), StatusCode::CONFLICT),
+    }
+}
+
+async fn form_overfor_skatt(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<SkattFormular>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, true) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(biljett) = anrop.kontext.biljett.as_deref() else {
+        return visa_korning_med_fel(
+            &tillstand,
+            &anrop,
+            id,
+            "Användarbiljett saknas för anrop till Grundbok",
+            StatusCode::FORBIDDEN,
+        );
+    };
+    let korning = match tillstand.db.hamta_lonekorning(anrop.foretag_id, id) {
+        Ok(Some(k)) => k,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let utkast = match bygg_skatteoverforing(&korning, &f.datum) {
+        Ok(u) => u,
+        Err(e) => {
+            return visa_korning_med_fel(
+                &tillstand,
+                &anrop,
+                id,
+                &e.to_string(),
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    };
+    let klient = GrundbokKlient::ny(&tillstand.konfig.grundbok_url, &tillstand.konfig.token);
+    let nyckel = idempotency_key_skatt(korning.korning.id);
+    let ver = match klient
+        .bokfor_verifikation(anrop.foretag_id, biljett, &nyckel, &utkast)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return visa_korning_med_fel(
+                &tillstand,
+                &anrop,
+                id,
+                &e.to_string(),
+                StatusCode::BAD_GATEWAY,
+            );
+        }
+    };
+    match tillstand
+        .db
+        .markera_skatt_overford(anrop.foretag_id, id, ver.id)
+    {
+        Ok(_) => Redirect::to(&format!("/korningar/{id}")).into_response(),
+        Err(e) => visa_korning_med_fel(&tillstand, &anrop, id, &e.to_string(), StatusCode::CONFLICT),
+    }
+}
+
+async fn form_synka_korning(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, true) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let korning = match tillstand.db.hamta_lonekorning(anrop.foretag_id, id) {
+        Ok(Some(k)) => k,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    if let Some(ver_id) = korning.korning.verifikation_id {
+        let klient = GrundbokKlient::ny(&tillstand.konfig.grundbok_url, &tillstand.konfig.token);
+        match klient.ar_verifikation_rattad(anrop.foretag_id, ver_id).await {
+            Ok(true) => {
+                let _ = tillstand.db.markera_rattad(anrop.foretag_id, id);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return visa_korning_med_fel(
+                    &tillstand,
+                    &anrop,
+                    id,
+                    &e.to_string(),
+                    StatusCode::BAD_GATEWAY,
+                );
+            }
+        }
+    }
+    Redirect::to(&format!("/korningar/{id}")).into_response()
+}
+
 fn visa_korning_med_fel(
     tillstand: &AppTillstand,
     anrop: &BehorigtAnrop,
@@ -1215,6 +1637,12 @@ fn rendera_korning_detalj(
         }
     }
 
+    let varning_en = if k.rader.len() == 1 && k.korning.status != KorningStatus::Bokford {
+        "<p class=\"fel\">Obs: Körningen innehåller bara en anställd. Inga namn skrivs i verifikationen, men lönen går ändå att läsa ut ur bokföringen.</p>"
+    } else {
+        ""
+    };
+
     let knappar = match k.korning.status {
         KorningStatus::Utkast => format!(
             "<div class=\"atgarder\">
@@ -1225,15 +1653,49 @@ fn rendera_korning_detalj(
         ),
         KorningStatus::Granskad => format!(
             "<div class=\"atgarder\">
+               <form method=\"post\" action=\"{bas}/korningar/{id}/bokfor\" class=\"atgarder\">
+                 <label>Bankkonto <input class=\"kort-tal\" type=\"number\" name=\"bankkonto\" value=\"1930\"></label>
+                 <button type=\"submit\">Bokför i Grundbok</button>
+               </form>
                <form method=\"post\" action=\"{bas}/korningar/{id}/utkast\" class=\"inline\"><button type=\"submit\">Tillbaka till utkast</button></form>
              </div>",
             id = k.korning.id,
         ),
-        KorningStatus::Bokford => "<p class=\"meta\">Körningen är bokförd och låst.</p>".to_string(),
+        KorningStatus::Bokford => {
+            let ver_info = k
+                .korning
+                .verifikation_nummer
+                .as_deref()
+                .map(|nr| format!("Verifikation: {}", escapa_html(nr)))
+                .unwrap_or_else(|| "Körningen är bokförd och låst.".into());
+            let rattad_info = if k.korning.rattad {
+                "<p class=\"fel\">Verifikationen är rättad i Grundbok. Du kan nu skapa en ny lönekörning för månaden.</p>".to_string()
+            } else {
+                format!(
+                    "<form method=\"post\" action=\"{bas}/korningar/{id}/synka\" class=\"inline\"><button type=\"submit\">Kontrollera status i Grundbok</button></form>",
+                    id = k.korning.id
+                )
+            };
+            let skatt_del = if k.korning.rattad {
+                String::new()
+            } else if k.korning.skatt_verifikation_id.is_some() {
+                "<p class=\"meta\">Skatt (2710) och arbetsgivaravgifter (2731) är överförda till skattekontot 1630.</p>".to_string()
+            } else {
+                format!(
+                    "<form method=\"post\" action=\"{bas}/korningar/{id}/skatt\" class=\"atgarder\" style=\"margin-top:0.5rem;\">
+                       <label>Datum för överföring till 1630 <input type=\"date\" name=\"datum\" required value=\"{utb}\"></label>
+                       <button type=\"submit\">För över skatt och avgifter till 1630</button>
+                     </form>",
+                    id = k.korning.id,
+                    utb = escapa_html(&k.korning.utbetalningsdag),
+                )
+            };
+            format!("<p class=\"meta\">{ver_info}</p><div class=\"atgarder\">{rattad_info}</div>{skatt_del}")
+        }
     };
 
     let kropp = format!(
-        r#"{fel_html}
+        r#"{fel_html}{varning_en}
         <section class="kort">
           <h2>Lönekörning {period} ({status_etikett})</h2>
           <p class="meta">Utbetalningsdag: {utb}</p>

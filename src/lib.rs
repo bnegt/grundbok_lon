@@ -2,6 +2,7 @@
 
 pub mod anstalld;
 pub mod avgift;
+pub mod bokforing;
 pub mod db;
 pub mod lonekorning;
 pub mod personnummer;
