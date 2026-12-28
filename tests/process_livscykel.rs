@@ -7,15 +7,15 @@ use std::time::{Duration, Instant};
 
 use tempfile::tempdir;
 
-fn las_http_svar(port: u16, sokvag: &str, hemlighet: Option<&str>) -> (u16, String) {
+fn las_http_svar(port: u16, sokvag: &str, headers: &[(&str, &str)]) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("kunde inte ansluta");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
 
     let mut req = format!("GET {sokvag} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
-    if let Some(h) = hemlighet {
-        req.push_str(&format!("X-Grundbok-Secret: {h}\r\n"));
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).unwrap();
@@ -69,22 +69,43 @@ fn startar_svarar_med_port_skapar_db_och_avslutas_vid_stdin_eof() {
     assert!(data_dir.join("grundbok_lon.db").exists());
 
     // Utan hemlighet -> 401
-    let (status_utan, _) = las_http_svar(port, "/", None);
+    let (status_utan, _) = las_http_svar(port, "/", &[]);
     assert_eq!(status_utan, 401);
 
     // Fel hemlighet -> 401
-    let (status_fel, _) = las_http_svar(port, "/", Some("fel"));
+    let (status_fel, _) = las_http_svar(port, "/", &[("X-Grundbok-Secret", "fel")]);
     assert_eq!(status_fel, 401);
 
-    // Rätt hemlighet -> 200 och startsida
-    let (status_ok, svar_ok) = las_http_svar(port, "/", Some(hemlighet));
+    // Bara läsrätt -> 403
+    let (status_las, _) = las_http_svar(
+        port,
+        "/",
+        &[
+            ("X-Grundbok-Secret", hemlighet),
+            ("X-Grundbok-Company-Id", "1"),
+            ("X-Grundbok-User-Rights", "las"),
+        ],
+    );
+    assert_eq!(status_las, 403);
+
+    // Rätt hemlighet och skrivrätt -> 200 och startsida
+    let (status_ok, svar_ok) = las_http_svar(
+        port,
+        "/",
+        &[
+            ("X-Grundbok-Secret", hemlighet),
+            ("X-Grundbok-Company-Id", "1"),
+            ("X-Grundbok-User-Rights", "las,skriv"),
+        ],
+    );
     assert_eq!(status_ok, 200);
     assert!(svar_ok.contains("<h1>Lön</h1>"));
 
-    // Rätt hemlighet på /health -> 200 och schema_version 1
-    let (status_halsa, svar_halsa) = las_http_svar(port, "/health", Some(hemlighet));
+    // Rätt hemlighet på /health -> 200 och schema_version 2
+    let (status_halsa, svar_halsa) =
+        las_http_svar(port, "/health", &[("X-Grundbok-Secret", hemlighet)]);
     assert_eq!(status_halsa, 200);
-    assert!(svar_halsa.contains("\"schema_version\":1"));
+    assert!(svar_halsa.contains("\"schema_version\":2"));
 
     // Stäng stdin -> processen ska avslutas snyggt.
     drop(stdin);

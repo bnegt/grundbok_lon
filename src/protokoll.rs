@@ -103,6 +103,11 @@ impl AnropKontext {
             bas_sokvag,
         }
     }
+
+    /// Returnerar `true` om användaren har skrivrättighet (`skriv`).
+    pub fn har_skrivratt(&self) -> bool {
+        self.ratter.iter().any(|r| r == "skriv")
+    }
 }
 
 /// Jämför den delade hemligheten i konstant tid.

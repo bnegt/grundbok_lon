@@ -10,11 +10,14 @@ use rusqlite::Connection;
 pub const DATABAS_FILNAMN: &str = "grundbok_lon.db";
 
 /// Versionerade SQL-migreringar som körs i stigande ordning.
-const MIGRERINGAR: &[(i64, &str, &str)] = &[(
-    1,
-    "0001_init",
-    include_str!("../migrations/0001_init.sql"),
-)];
+const MIGRERINGAR: &[(i64, &str, &str)] = &[
+    (1, "0001_init", include_str!("../migrations/0001_init.sql")),
+    (
+        2,
+        "0002_anstallda",
+        include_str!("../migrations/0002_anstallda.sql"),
+    ),
+];
 
 /// Trådsäker handtag till pluginets SQLite-databas.
 #[derive(Clone)]
@@ -59,6 +62,22 @@ impl Db {
     /// Sökvägen till databasfilen.
     pub fn sokvag(&self) -> &Path {
         &self.sokvag
+    }
+
+    /// Kör en funktion med låst databasanslutning.
+    pub(crate) fn med_anslutning<T, E>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<crate::anstalld::AnstalldFel>,
+    {
+        let conn = self.conn.lock().map_err(|_| {
+            E::from(crate::anstalld::AnstalldFel::Databas(
+                "Databaslåset är förgiftat".into(),
+            ))
+        })?;
+        f(&conn)
     }
 
     /// Returnerar högsta applicerade migreringsversionen (0 om inga körts).
@@ -133,17 +152,17 @@ mod tests {
         let dir = tempdir().unwrap();
         let db1 = Db::oppna_i_katalog(dir.path()).unwrap();
         assert!(dir.path().join(DATABAS_FILNAMN).exists());
-        assert_eq!(db1.schema_version().unwrap(), 1);
+        assert_eq!(db1.schema_version().unwrap(), 2);
         drop(db1);
 
         // Att öppna igen ska vara helt idempotent.
         let db2 = Db::oppna_i_katalog(dir.path()).unwrap();
-        assert_eq!(db2.schema_version().unwrap(), 1);
+        assert_eq!(db2.schema_version().unwrap(), 2);
     }
 
     #[test]
     fn i_minnet_fungerar() {
         let db = Db::i_minnet().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), 2);
     }
 }
