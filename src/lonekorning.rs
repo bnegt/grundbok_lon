@@ -607,6 +607,70 @@ impl Db {
         })?;
         Ok(())
     }
+
+    /// Sparar verifikations-id för överföring av personalskatt (2710) och arbetsgivaravgift (2731) till 1630.
+    pub fn markera_skatt_overford(
+        &self,
+        foretag_id: i64,
+        korning_id: i64,
+        skatt_verifikation_id: i64,
+    ) -> Result<LonekorningMedRader, AnstalldFel> {
+        let korning = self
+            .hamta_lonekorning(foretag_id, korning_id)?
+            .ok_or(AnstalldFel::HittadesInte)?;
+        if korning.korning.status != KorningStatus::Bokford {
+            return Err(AnstalldFel::Konflikt(
+                "Lönekörningen måste vara bokförd innan skatt och avgifter förs över till 1630"
+                    .into(),
+            ));
+        }
+        if korning.korning.skatt_verifikation_id.is_some() {
+            return Err(AnstalldFel::Konflikt(
+                "Skatt och arbetsgivaravgifter är redan överförda till 1630".into(),
+            ));
+        }
+        self.med_anslutning(|conn| {
+            conn.execute(
+                "UPDATE lonekorningar
+                 SET skatt_verifikation_id = ?1, uppdaterad_vid = datetime('now')
+                 WHERE foretag_id = ?2 AND id = ?3 AND status = 'bokford'",
+                params![skatt_verifikation_id, foretag_id, korning_id],
+            )
+            .map_err(|e| AnstalldFel::Databas(e.to_string()))
+        })?;
+
+        self.hamta_lonekorning(foretag_id, korning_id)?
+            .ok_or(AnstalldFel::HittadesInte)
+    }
+
+    /// Markerar en bokförd körning som rättad (när dess verifikation rättats i Grundbok),
+    /// vilket låter företaget skapa en ny lönekörning för samma månad.
+    pub fn markera_rattad(
+        &self,
+        foretag_id: i64,
+        korning_id: i64,
+    ) -> Result<LonekorningMedRader, AnstalldFel> {
+        let korning = self
+            .hamta_lonekorning(foretag_id, korning_id)?
+            .ok_or(AnstalldFel::HittadesInte)?;
+        if korning.korning.status != KorningStatus::Bokford {
+            return Err(AnstalldFel::Konflikt(
+                "Bara en bokförd körning kan markeras som rättad".into(),
+            ));
+        }
+        self.med_anslutning(|conn| {
+            conn.execute(
+                "UPDATE lonekorningar
+                 SET rattad = 1, uppdaterad_vid = datetime('now')
+                 WHERE foretag_id = ?1 AND id = ?2 AND status = 'bokford'",
+                params![foretag_id, korning_id],
+            )
+            .map_err(|e| AnstalldFel::Databas(e.to_string()))
+        })?;
+
+        self.hamta_lonekorning(foretag_id, korning_id)?
+            .ok_or(AnstalldFel::HittadesInte)
+    }
 }
 
 fn sammanstall_korning(korning: Lonekorning, rader: Vec<LonekorningRad>) -> LonekorningMedRader {
