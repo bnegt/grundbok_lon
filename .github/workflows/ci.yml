@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# En ny commit i en PR avbryter den förra körningen. På main körs alla klart.
+# En GitHub-release skapas aldrig automatiskt av CI.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test
+
+  build-linux:
+    # Äldre Ubuntu-bas så att binären fungerar på fler Linux-distributioner.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --release
+      - name: Paketera zip för Linux
+        run: |
+          mkdir -p dist
+          zip -j dist/grundbok-lon-linux-x86_64.zip target/release/grundbok-lon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grundbok-lon-linux-x86_64
+          path: dist/grundbok-lon-linux-x86_64.zip
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test
+      - run: cargo build --release
+      - name: Paketera zip för Windows
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path target/release/grundbok-lon.exe -DestinationPath dist/grundbok-lon-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grundbok-lon-windows-x86_64
+          path: dist/grundbok-lon-windows-x86_64.zip
+
+  manifest:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: grundbok-lon-linux-x86_64
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: grundbok-lon-windows-x86_64
+          path: dist
+      - name: Bygg manifest med SHA-256
+        run: python3 packaging/bygg-manifest.py --dist dist --ut dist/grundbok-plugin.json
+      - name: Visa färdigt manifest
+        run: cat dist/grundbok-plugin.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grundbok-lon-release-paket
+          path: |
+            dist/grundbok-plugin.json
+            dist/grundbok-lon-linux-x86_64.zip
+            dist/grundbok-lon-windows-x86_64.zip

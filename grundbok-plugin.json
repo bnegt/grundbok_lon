@@ -1,0 +1,21 @@
+{
+  "namn": "lon",
+  "titel": "Lön",
+  "version": "0.1.0",
+  "protokoll": 1,
+  "minst_grundbok": "0.1.2",
+  "ratter": ["las", "skriv"],
+  "former": ["ab"],
+  "system": {
+    "linux-x86_64": {
+      "fil": "grundbok-lon-linux-x86_64.zip",
+      "startprogram": "grundbok-lon",
+      "sha256": ""
+    },
+    "windows-x86_64": {
+      "fil": "grundbok-lon-windows-x86_64.zip",
+      "startprogram": "grundbok-lon.exe",
+      "sha256": ""
+    }
+  }
+}
