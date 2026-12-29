@@ -9,6 +9,7 @@ pub mod lonekorning;
 pub mod pdf;
 pub mod personnummer;
 pub mod protokoll;
+pub mod semester;
 pub mod webb;
 
 use std::sync::Arc;

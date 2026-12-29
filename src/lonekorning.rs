@@ -74,6 +74,11 @@ pub struct LonekorningRad {
     pub personnummer: Personnummer,
     pub fodelsear: i32,
     pub lonekonto: i32,
+    pub grund_brutto_ore: i64,
+    pub semesterdagar: i32,
+    pub semestertillagg_ore: i64,
+    pub semesterersattning_dagar: i32,
+    pub semesterersattning_ore: i64,
     pub brutto_ore: i64,
     pub skatt_ore: i64,
     pub arbetsgivaravgift_ore: i64,
@@ -187,11 +192,16 @@ fn las_rad(rad: &rusqlite::Row<'_>) -> rusqlite::Result<LonekorningRad> {
         personnummer,
         fodelsear: rad.get(5)?,
         lonekonto: rad.get(6)?,
-        brutto_ore: rad.get(7)?,
-        skatt_ore: rad.get(8)?,
-        arbetsgivaravgift_ore: rad.get(9)?,
-        netto_ore: rad.get(10)?,
-        avgift_text: rad.get(11)?,
+        grund_brutto_ore: rad.get(7)?,
+        semesterdagar: rad.get(8)?,
+        semestertillagg_ore: rad.get(9)?,
+        semesterersattning_dagar: rad.get(10)?,
+        semesterersattning_ore: rad.get(11)?,
+        brutto_ore: rad.get(12)?,
+        skatt_ore: rad.get(13)?,
+        arbetsgivaravgift_ore: rad.get(14)?,
+        netto_ore: rad.get(15)?,
+        avgift_text: rad.get(16)?,
     })
 }
 
@@ -201,7 +211,9 @@ const SELECT_KORNING: &str = "SELECT id, foretag_id, ar, manad, utbetalningsdag,
  FROM lonekorningar";
 
 const SELECT_RAD: &str = "SELECT id, korning_id, anstalld_id, anstalld_namn, personnummer,
-        fodelsear, lonekonto, brutto_ore, skatt_ore, arbetsgivaravgift_ore, netto_ore, avgift_text
+        fodelsear, lonekonto, grund_brutto_ore, semesterdagar, semestertillagg_ore,
+        semesterersattning_dagar, semesterersattning_ore,
+        brutto_ore, skatt_ore, arbetsgivaravgift_ore, netto_ore, avgift_text
  FROM lonekorning_rader";
 
 impl Db {
@@ -272,8 +284,9 @@ impl Db {
                 tx.execute(
                     "INSERT INTO lonekorning_rader
                         (korning_id, anstalld_id, anstalld_namn, personnummer, fodelsear,
-                         lonekonto, brutto_ore, skatt_ore, arbetsgivaravgift_ore, netto_ore, avgift_text)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                         lonekonto, grund_brutto_ore, brutto_ore, skatt_ore, arbetsgivaravgift_ore,
+                         netto_ore, avgift_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         kid,
                         a.id,
@@ -414,14 +427,15 @@ impl Db {
             .find(|r| r.id == rad_id)
             .ok_or(AnstalldFel::HittadesInte)?;
 
+        let total_brutto_ore = brutto_ore + rad.semestertillagg_ore + rad.semesterersattning_ore;
         let avgift = berakna_arbetsgivaravgift(
             korning.korning.ar,
             korning.korning.manad,
             rad.fodelsear,
-            brutto_ore,
+            total_brutto_ore,
         )
         .map_err(AnstalldFel::Validering)?;
-        let netto_ore = brutto_ore - skatt_ore;
+        let netto_ore = total_brutto_ore - skatt_ore;
 
         self.med_anslutning_mut(|conn| {
             let tx = conn
@@ -430,11 +444,12 @@ impl Db {
             let n = tx
                 .execute(
                     "UPDATE lonekorning_rader
-                     SET brutto_ore = ?1, skatt_ore = ?2, arbetsgivaravgift_ore = ?3,
-                         netto_ore = ?4, avgift_text = ?5
-                     WHERE id = ?6 AND korning_id = ?7",
+                     SET grund_brutto_ore = ?1, brutto_ore = ?2, skatt_ore = ?3,
+                         arbetsgivaravgift_ore = ?4, netto_ore = ?5, avgift_text = ?6
+                     WHERE id = ?7 AND korning_id = ?8",
                     params![
                         brutto_ore,
+                        total_brutto_ore,
                         skatt_ore,
                         avgift.avgift_ore,
                         netto_ore,
@@ -568,7 +583,14 @@ impl Db {
             }
             tx.execute(
                 "UPDATE anstallda
-                 SET har_bokford_lon = 1, uppdaterad_vid = datetime('now')
+                 SET har_bokford_lon = 1,
+                     uttagna_semesterdagar = uttagna_semesterdagar + COALESCE(
+                         (SELECT r.semesterdagar + r.semesterersattning_dagar
+                          FROM lonekorning_rader r
+                          WHERE r.korning_id = ?2 AND r.anstalld_id = anstallda.id),
+                         0
+                     ),
+                     uppdaterad_vid = datetime('now')
                  WHERE foretag_id = ?1
                    AND id IN (SELECT anstalld_id FROM lonekorning_rader WHERE korning_id = ?2)",
                 params![foretag_id, korning_id],
