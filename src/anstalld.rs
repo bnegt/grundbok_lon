@@ -48,6 +48,10 @@ pub struct Anstalld {
     pub har_bokford_lon: bool,
     /// Tidpunkt när anställningen avslutades (`None` = aktiv).
     pub avslutad_vid: Option<String>,
+    pub semesterratt_dagar: i32,
+    pub intjanade_semesterdagar: i32,
+    pub sparade_semesterdagar: i32,
+    pub uttagna_semesterdagar: i32,
     pub skapad_vid: String,
     pub uppdaterad_vid: String,
 }
@@ -79,6 +83,11 @@ impl Anstalld {
 
     pub fn skatteavdrag_kr(&self) -> i64 {
         self.skatteavdrag_ore / 100
+    }
+
+    pub fn kvarvarande_semesterdagar(&self) -> i32 {
+        (self.intjanade_semesterdagar + self.sparade_semesterdagar - self.uttagna_semesterdagar)
+            .max(0)
     }
 }
 
@@ -170,13 +179,19 @@ fn las_rad(rad: &rusqlite::Row<'_>) -> rusqlite::Result<Anstalld> {
         lonekonto: rad.get(6)?,
         har_bokford_lon: har_bokford != 0,
         avslutad_vid: rad.get(8)?,
-        skapad_vid: rad.get(9)?,
-        uppdaterad_vid: rad.get(10)?,
+        semesterratt_dagar: rad.get(9)?,
+        intjanade_semesterdagar: rad.get(10)?,
+        sparade_semesterdagar: rad.get(11)?,
+        uttagna_semesterdagar: rad.get(12)?,
+        skapad_vid: rad.get(13)?,
+        uppdaterad_vid: rad.get(14)?,
     })
 }
 
 const SELECT_ANSTALLD: &str = "SELECT id, foretag_id, namn, personnummer, manadslon_ore,
-        skatteavdrag_ore, lonekonto, har_bokford_lon, avslutad_vid, skapad_vid, uppdaterad_vid
+        skatteavdrag_ore, lonekonto, har_bokford_lon, avslutad_vid,
+        semesterratt_dagar, intjanade_semesterdagar, sparade_semesterdagar, uttagna_semesterdagar,
+        skapad_vid, uppdaterad_vid
  FROM anstallda";
 
 impl Db {

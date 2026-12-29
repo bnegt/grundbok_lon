@@ -18,6 +18,7 @@ use crate::lonekorning::{
 };
 use crate::pdf::{alla_lonebesked_pdf, lonebesked_pdf};
 use crate::protokoll::{hemlighet_stammer, AnropKontext};
+use crate::semester::{RadSemesterInmatning, UppdateraSemesterInmatning};
 use crate::AppTillstand;
 
 /// Bygger HTTP-routern där varje anrop kräver rätt `X-Grundbok-Secret`.
@@ -44,6 +45,7 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
             get(ladda_ner_ett_lonebesked),
         )
         .route("/korningar/{id}/ta-bort", post(form_ta_bort_korning))
+        .route("/semester", get(semester_sida))
         .route("/agi", get(agi_sida))
         .route(
             "/api/anstallda",
@@ -56,6 +58,7 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
                 .delete(api_ta_bort_anstalld),
         )
         .route("/api/anstallda/{id}/avsluta", post(api_avsluta_anstalld))
+        .route("/api/anstallda/{id}/semester", put(api_uppdatera_semester))
         .route(
             "/api/korningar",
             get(api_lista_korningar).post(api_skapa_korning),
@@ -65,6 +68,10 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
             get(api_hamta_korning).delete(api_ta_bort_korning),
         )
         .route("/api/korningar/{id}/rader/{rad_id}", put(api_uppdatera_rad))
+        .route(
+            "/api/korningar/{id}/rader/{rad_id}/semester",
+            put(api_uppdatera_rad_semester),
+        )
         .route("/api/korningar/{id}/granska", post(api_granska_korning))
         .route("/api/korningar/{id}/utkast", post(api_aterga_utkast))
         .route("/api/korningar/{id}/provkor", post(api_provkor_korning))
@@ -73,6 +80,7 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         .route("/api/korningar/{id}/synka", post(api_synka_korning))
         .route("/api/agi/{ar}", get(api_agi_ar))
         .route("/api/agi/{ar}/{manad}", get(api_agi_manad))
+        .route("/api/semester/skuld", get(api_semester_skuld))
         .route("/health", get(halsa))
         .layer(middleware::from_fn_with_state(
             tillstand.clone(),
@@ -621,6 +629,64 @@ async fn api_agi_manad(
     }
 }
 
+async fn api_uppdatera_semester(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(inmatning): Json<UppdateraSemesterInmatning>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand
+        .db
+        .uppdatera_semestersaldo(anrop.foretag_id, id, &inmatning)
+    {
+        Ok(a) => (StatusCode::OK, Json(a)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_uppdatera_rad_semester(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path((id, rad_id)): Path<(i64, i64)>,
+    Json(inmatning): Json<RadSemesterInmatning>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand
+        .db
+        .uppdatera_rad_semester(anrop.foretag_id, id, rad_id, &inmatning)
+    {
+        Ok(k) => (StatusCode::OK, Json(k)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_semester_skuld(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Query(q): Query<AgiQuery>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let ar = q.ar.unwrap_or(2026);
+    let manad = q.manad.unwrap_or(12);
+    match tillstand
+        .db
+        .berakna_semesterloneskuld(anrop.foretag_id, ar, manad)
+    {
+        Ok(s) => (StatusCode::OK, Json(s)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTML-gränssnitt (serverrenderat för Grundboks isolerade iframe)
 // ---------------------------------------------------------------------------
@@ -1113,6 +1179,7 @@ fn rendera_sida(rubrik: &str, innehall: &str, kontext: &AnropKontext) -> String 
     <nav>
       <a href="{bas}/">Anställda</a>
       <a href="{bas}/korningar">Lönekörningar</a>
+      <a href="{bas}/semester">Semester</a>
       <a href="{bas}/agi">AGI</a>
     </nav>
     {innehall}
@@ -1583,6 +1650,95 @@ fn pdf_svar(filnamn: &str, bytes: Vec<u8>) -> Response {
 struct AgiQuery {
     ar: Option<i32>,
     manad: Option<u32>,
+}
+
+async fn semester_sida(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Query(q): Query<AgiQuery>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, true) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let ar = q.ar.unwrap_or(2026);
+    let manad = q.manad.unwrap_or(12);
+    let skuld = match tillstand
+        .db
+        .berakna_semesterloneskuld(anrop.foretag_id, ar, manad)
+    {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Html(rendera_sida(
+                    "Semester",
+                    &format!(
+                        "<section class=\"kort\"><p class=\"fel\">{}</p></section>",
+                        escapa_html(&e.to_string())
+                    ),
+                    &anrop.kontext,
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    let mut rader_html = String::new();
+    for r in &skuld.rader {
+        rader_html.push_str(&format!(
+            "<tr>
+               <td>{}</td>
+               <td class=\"num\">{}</td>
+               <td class=\"num\">{}</td>
+               <td class=\"num\">{}</td>
+               <td class=\"num\">{}</td>
+               <td class=\"num\">{} kr</td>
+               <td class=\"num\">{} kr</td>
+             </tr>",
+            escapa_html(&r.anstalld_namn),
+            r.intjanade_dagar,
+            r.sparade_dagar,
+            r.uttagna_dagar,
+            r.kvarvarande_dagar,
+            r.skuld_lon_ore / 100,
+            r.skuld_sociala_ore / 100,
+        ));
+    }
+    let kropp = format!(
+        r#"<section class="kort">
+          <h2>Semesterlöneskuld ({ar:04}-{manad:02})</h2>
+          <p class="meta">Beräknad enligt sammalöneregeln i Semesterlagen (4,6 % + 0,43 % = 5,03 % av månadslönen per kvarvarande dag). Konto 2920 (semesterlöneskuld) och 2941 (sociala avgifter).</p>
+          <table>
+            <thead>
+              <tr>
+                <th>Anställd</th>
+                <th class="num">Intjänade</th>
+                <th class="num">Sparade</th>
+                <th class="num">Uttagna</th>
+                <th class="num">Kvar</th>
+                <th class="num">Skuld (2920)</th>
+                <th class="num">Sociala avg. (2941)</th>
+              </tr>
+            </thead>
+            <tbody>{rader_html}</tbody>
+            <tfoot>
+              <tr>
+                <td colspan="5">Summa</td>
+                <td class="num">{} kr</td>
+                <td class="num">{} kr</td>
+              </tr>
+            </tfoot>
+          </table>
+        </section>"#,
+        skuld.summa_skuld_lon_ore / 100,
+        skuld.summa_skuld_sociala_ore / 100,
+    );
+    (
+        StatusCode::OK,
+        Html(rendera_sida("Semester", &kropp, &anrop.kontext)),
+    )
+        .into_response()
 }
 
 async fn agi_sida(
@@ -2317,6 +2473,6 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&kropp).unwrap();
         assert_eq!(json["status"], "ok");
         assert_eq!(json["namn"], "lon");
-        assert_eq!(json["schema_version"], 3);
+        assert_eq!(json["schema_version"], 4);
     }
 }
