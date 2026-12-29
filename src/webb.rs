@@ -8,6 +8,7 @@ use axum::routing::{get, post, put};
 use axum::{Form, Json, Router};
 use serde::{Deserialize, Serialize};
 
+use crate::agi_xml::{generera_agi_xml, AgiAvsandare};
 use crate::anstalld::{Anstalld, AnstalldFel, AnstalldInmatning};
 use crate::bokforing::{
     bygg_loneverifikation, bygg_skatteoverforing, idempotency_key_lon, idempotency_key_skatt,
@@ -51,6 +52,7 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         .route("/korningar/{id}/ta-bort", post(form_ta_bort_korning))
         .route("/semester", get(semester_sida))
         .route("/agi", get(agi_sida))
+        .route("/agi/{ar}/{manad}/xml", get(ladda_ner_agi_xml))
         .route(
             "/api/anstallda",
             get(api_lista_anstallda).post(api_skapa_anstalld),
@@ -102,6 +104,7 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         .route("/api/korningar/{id}/synka", post(api_synka_korning))
         .route("/api/agi/{ar}", get(api_agi_ar))
         .route("/api/agi/{ar}/{manad}", get(api_agi_manad))
+        .route("/api/agi/{ar}/{manad}/xml", get(ladda_ner_agi_xml))
         .route("/api/semester/skuld", get(api_semester_skuld))
         .route("/api/skattetabell/importera", post(api_importera_skattetabell))
         .route("/api/skattetabell/ar", get(api_skattetabell_ar))
@@ -651,6 +654,73 @@ async fn api_agi_manad(
         Ok(agi) => (StatusCode::OK, Json(agi)).into_response(),
         Err(e) => fel_till_api_svar(e),
     }
+}
+
+#[derive(Deserialize, Default)]
+struct AgiXmlQuery {
+    #[serde(default)]
+    orgnr: Option<String>,
+    #[serde(default)]
+    kontakt: Option<String>,
+    #[serde(default)]
+    telefon: Option<String>,
+    #[serde(default)]
+    epost: Option<String>,
+}
+
+async fn ladda_ner_agi_xml(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path((ar, manad)): Path<(i32, u32)>,
+    Query(q): Query<AgiXmlQuery>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let agi = match tillstand.db.berakna_agi_manad(anrop.foretag_id, ar, manad) {
+        Ok(a) => a,
+        Err(e) => return fel_till_api_svar(e),
+    };
+    let klient = GrundbokKlient::ny(&tillstand.konfig.grundbok_url, &tillstand.konfig.token);
+    let (foretag_namn, foretag_orgnr) = klient.hamta_foretag_info(anrop.foretag_id).await;
+    let orgnr = q
+        .orgnr
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(foretag_orgnr);
+    let kontakt_namn = q
+        .kontakt
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| anrop.kontext.anvandarnamn.clone())
+        .unwrap_or(foretag_namn);
+
+    let avsandare = AgiAvsandare {
+        orgnr,
+        kontakt_namn,
+        kontakt_telefon: q.telefon.unwrap_or_default(),
+        kontakt_epost: q.epost.unwrap_or_default(),
+        skapad: format!("{:04}-{:02}-01T00:00:00", agi.ar, agi.manad),
+    };
+    let xml = match generera_agi_xml(&agi, &avsandare) {
+        Ok(x) => x,
+        Err(e) => return fel_till_api_svar(e),
+    };
+    let filnamn = format!("agi-{:04}-{:02}.xml", agi.ar, agi.manad);
+    (
+        StatusCode::OK,
+        [
+            (
+                "content-type",
+                "application/xml; charset=utf-8".to_string(),
+            ),
+            (
+                "content-disposition",
+                format!("attachment; filename=\"{filnamn}\""),
+            ),
+        ],
+        xml,
+    )
+        .into_response()
 }
 
 async fn api_uppdatera_semester(
@@ -2054,7 +2124,7 @@ async fn agi_sida(
         format!(
             "<section class=\"kort\">
                <h2>Individuppgifter {ar:04}-{vald_manad:02} (sista dag {sista})</h2>
-               <p class=\"meta\">Huvuduppgift: ruta 487 = {r487} kr, ruta 497 = {r497} kr, att betala = {summa} kr.</p>
+               <p class=\"meta\">Huvuduppgift: ruta 487 = {r487} kr, ruta 497 = {r497} kr, att betala = {summa} kr. <a href=\"{bas}/agi/{ar}/{vald_manad}/xml\">Ladda ner AGI-fil (XML)</a></p>
                {diff_varning}
                {individ_html}
              </section>",
