@@ -85,6 +85,10 @@ pub struct LonekorningRad {
     pub sjukavdrag_ore: i64,
     pub sjuklon_ore: i64,
     pub karensavdrag_ore: i64,
+    pub skattepliktig_forman_ore: i64,
+    pub bilforman_ore: i64,
+    pub ovrig_forman_ore: i64,
+    pub har_kostforman: bool,
     pub brutto_ore: i64,
     pub skatt_ore: i64,
     pub arbetsgivaravgift_ore: i64,
@@ -209,11 +213,15 @@ fn las_rad(rad: &rusqlite::Row<'_>) -> rusqlite::Result<LonekorningRad> {
         sjukavdrag_ore: rad.get(15)?,
         sjuklon_ore: rad.get(16)?,
         karensavdrag_ore: rad.get(17)?,
-        brutto_ore: rad.get(18)?,
-        skatt_ore: rad.get(19)?,
-        arbetsgivaravgift_ore: rad.get(20)?,
-        netto_ore: rad.get(21)?,
-        avgift_text: rad.get(22)?,
+        skattepliktig_forman_ore: rad.get(18)?,
+        bilforman_ore: rad.get(19)?,
+        ovrig_forman_ore: rad.get(20)?,
+        har_kostforman: rad.get::<_, i64>(21)? != 0,
+        brutto_ore: rad.get(22)?,
+        skatt_ore: rad.get(23)?,
+        arbetsgivaravgift_ore: rad.get(24)?,
+        netto_ore: rad.get(25)?,
+        avgift_text: rad.get(26)?,
     })
 }
 
@@ -227,6 +235,7 @@ const SELECT_RAD: &str = "SELECT id, korning_id, anstalld_id, anstalld_namn, per
         grund_brutto_ore, semesterdagar, semestertillagg_ore,
         semesterersattning_dagar, semesterersattning_ore,
         sjukavdrag_ore, sjuklon_ore, karensavdrag_ore,
+        skattepliktig_forman_ore, bilforman_ore, ovrig_forman_ore, har_kostforman,
         brutto_ore, skatt_ore, arbetsgivaravgift_ore, netto_ore, avgift_text
  FROM lonekorning_rader";
 

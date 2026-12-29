@@ -101,11 +101,11 @@ fn startar_svarar_med_port_skapar_db_och_avslutas_vid_stdin_eof() {
     assert_eq!(status_ok, 200);
     assert!(svar_ok.contains("<h1>Lön</h1>"));
 
-    // Rätt hemlighet på /health -> 200 och schema_version 6
+    // Rätt hemlighet på /health -> 200 och schema_version 7
     let (status_halsa, svar_halsa) =
         las_http_svar(port, "/health", &[("X-Grundbok-Secret", hemlighet)]);
     assert_eq!(status_halsa, 200);
-    assert!(svar_halsa.contains("\"schema_version\":6"));
+    assert!(svar_halsa.contains("\"schema_version\":7"));
 
     // Stäng stdin -> processen ska avslutas snyggt.
     drop(stdin);

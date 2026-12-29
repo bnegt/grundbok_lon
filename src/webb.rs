@@ -13,6 +13,7 @@ use crate::bokforing::{
     bygg_loneverifikation, bygg_skatteoverforing, idempotency_key_lon, idempotency_key_skatt,
     BokforingFel, GrundbokKlient, KONTO_BANK_STANDARD,
 };
+use crate::forman::FormanerRadInmatning;
 use crate::lonekorning::{
     KorningStatus, LonekorningMedRader, NyLonekorning, UppdateraRadInmatning,
 };
@@ -82,6 +83,10 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         .route(
             "/api/korningar/{id}/rader/{rad_id}/timmar",
             put(api_uppdatera_rad_timmar),
+        )
+        .route(
+            "/api/korningar/{id}/rader/{rad_id}/formaner",
+            get(api_hamta_rad_formaner).put(api_uppdatera_rad_formaner),
         )
         .route("/api/korningar/{id}/granska", post(api_granska_korning))
         .route("/api/korningar/{id}/utkast", post(api_aterga_utkast))
@@ -747,6 +752,40 @@ async fn api_uppdatera_rad_timmar(
     match tillstand
         .db
         .registrera_arbetade_timmar(anrop.foretag_id, id, rad_id, &inmatning)
+    {
+        Ok(k) => (StatusCode::OK, Json(k)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_hamta_rad_formaner(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path((id, rad_id)): Path<(i64, i64)>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.hamta_formaner(anrop.foretag_id, id, rad_id) {
+        Ok(lista) => (StatusCode::OK, Json(lista)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_uppdatera_rad_formaner(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path((id, rad_id)): Path<(i64, i64)>,
+    Json(inmatning): Json<FormanerRadInmatning>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand
+        .db
+        .registrera_formaner(anrop.foretag_id, id, rad_id, &inmatning)
     {
         Ok(k) => (StatusCode::OK, Json(k)).into_response(),
         Err(e) => fel_till_api_svar(e),
@@ -2559,6 +2598,6 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&kropp).unwrap();
         assert_eq!(json["status"], "ok");
         assert_eq!(json["namn"], "lon");
-        assert_eq!(json["schema_version"], 6);
+        assert_eq!(json["schema_version"], 7);
     }
 }
