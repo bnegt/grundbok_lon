@@ -74,6 +74,9 @@ pub struct LonekorningRad {
     pub personnummer: Personnummer,
     pub fodelsear: i32,
     pub lonekonto: i32,
+    pub loneform: String,
+    pub timlon_ore: i64,
+    pub arbetade_timmar_hundradelar: i64,
     pub grund_brutto_ore: i64,
     pub semesterdagar: i32,
     pub semestertillagg_ore: i64,
@@ -195,19 +198,22 @@ fn las_rad(rad: &rusqlite::Row<'_>) -> rusqlite::Result<LonekorningRad> {
         personnummer,
         fodelsear: rad.get(5)?,
         lonekonto: rad.get(6)?,
-        grund_brutto_ore: rad.get(7)?,
-        semesterdagar: rad.get(8)?,
-        semestertillagg_ore: rad.get(9)?,
-        semesterersattning_dagar: rad.get(10)?,
-        semesterersattning_ore: rad.get(11)?,
-        sjukavdrag_ore: rad.get(12)?,
-        sjuklon_ore: rad.get(13)?,
-        karensavdrag_ore: rad.get(14)?,
-        brutto_ore: rad.get(15)?,
-        skatt_ore: rad.get(16)?,
-        arbetsgivaravgift_ore: rad.get(17)?,
-        netto_ore: rad.get(18)?,
-        avgift_text: rad.get(19)?,
+        loneform: rad.get(7)?,
+        timlon_ore: rad.get(8)?,
+        arbetade_timmar_hundradelar: rad.get(9)?,
+        grund_brutto_ore: rad.get(10)?,
+        semesterdagar: rad.get(11)?,
+        semestertillagg_ore: rad.get(12)?,
+        semesterersattning_dagar: rad.get(13)?,
+        semesterersattning_ore: rad.get(14)?,
+        sjukavdrag_ore: rad.get(15)?,
+        sjuklon_ore: rad.get(16)?,
+        karensavdrag_ore: rad.get(17)?,
+        brutto_ore: rad.get(18)?,
+        skatt_ore: rad.get(19)?,
+        arbetsgivaravgift_ore: rad.get(20)?,
+        netto_ore: rad.get(21)?,
+        avgift_text: rad.get(22)?,
     })
 }
 
@@ -217,7 +223,8 @@ const SELECT_KORNING: &str = "SELECT id, foretag_id, ar, manad, utbetalningsdag,
  FROM lonekorningar";
 
 const SELECT_RAD: &str = "SELECT id, korning_id, anstalld_id, anstalld_namn, personnummer,
-        fodelsear, lonekonto, grund_brutto_ore, semesterdagar, semestertillagg_ore,
+        fodelsear, lonekonto, loneform, timlon_ore, arbetade_timmar_hundradelar,
+        grund_brutto_ore, semesterdagar, semestertillagg_ore,
         semesterersattning_dagar, semesterersattning_ore,
         sjukavdrag_ore, sjuklon_ore, karensavdrag_ore,
         brutto_ore, skatt_ore, arbetsgivaravgift_ore, netto_ore, avgift_text
@@ -256,11 +263,16 @@ impl Db {
         let mut beraknade = Vec::with_capacity(aktiva.len());
         for a in aktiva {
             let fodelsear = a.personnummer.fodelsear();
+            let (start_brutto, start_skatt) = if a.loneform == "timme" {
+                (0, 0)
+            } else {
+                (a.manadslon_ore, a.skatteavdrag_ore)
+            };
             let avgift =
-                berakna_arbetsgivaravgift(inmatning.ar, inmatning.manad, fodelsear, a.manadslon_ore)
+                berakna_arbetsgivaravgift(inmatning.ar, inmatning.manad, fodelsear, start_brutto)
                     .map_err(AnstalldFel::Validering)?;
-            let netto_ore = a.manadslon_ore - a.skatteavdrag_ore;
-            beraknade.push((a, fodelsear, avgift, netto_ore));
+            let netto_ore = start_brutto - start_skatt;
+            beraknade.push((a, fodelsear, start_brutto, start_skatt, avgift, netto_ore));
         }
 
         let korning_id = self.med_anslutning_mut(|conn| {
@@ -287,13 +299,13 @@ impl Db {
             }
             let kid = tx.last_insert_rowid();
 
-            for (a, fodelsear, avgift, netto_ore) in &beraknade {
+            for (a, fodelsear, start_brutto, start_skatt, avgift, netto_ore) in &beraknade {
                 tx.execute(
                     "INSERT INTO lonekorning_rader
                         (korning_id, anstalld_id, anstalld_namn, personnummer, fodelsear,
-                         lonekonto, grund_brutto_ore, brutto_ore, skatt_ore, arbetsgivaravgift_ore,
-                         netto_ore, avgift_text)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11)",
+                         lonekonto, loneform, timlon_ore, grund_brutto_ore, brutto_ore,
+                         skatt_ore, arbetsgivaravgift_ore, netto_ore, avgift_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         kid,
                         a.id,
@@ -301,8 +313,10 @@ impl Db {
                         a.personnummer.as_str(),
                         fodelsear,
                         a.lonekonto,
-                        a.manadslon_ore,
-                        a.skatteavdrag_ore,
+                        a.loneform,
+                        a.timlon_ore,
+                        start_brutto,
+                        start_skatt,
                         avgift.avgift_ore,
                         netto_ore,
                         avgift.text,

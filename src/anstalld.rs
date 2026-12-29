@@ -52,6 +52,8 @@ pub struct Anstalld {
     pub intjanade_semesterdagar: i32,
     pub sparade_semesterdagar: i32,
     pub uttagna_semesterdagar: i32,
+    pub loneform: String,
+    pub timlon_ore: i64,
     pub skapad_vid: String,
     pub uppdaterad_vid: String,
 }
@@ -183,15 +185,17 @@ fn las_rad(rad: &rusqlite::Row<'_>) -> rusqlite::Result<Anstalld> {
         intjanade_semesterdagar: rad.get(10)?,
         sparade_semesterdagar: rad.get(11)?,
         uttagna_semesterdagar: rad.get(12)?,
-        skapad_vid: rad.get(13)?,
-        uppdaterad_vid: rad.get(14)?,
+        loneform: rad.get(13)?,
+        timlon_ore: rad.get(14)?,
+        skapad_vid: rad.get(15)?,
+        uppdaterad_vid: rad.get(16)?,
     })
 }
 
 const SELECT_ANSTALLD: &str = "SELECT id, foretag_id, namn, personnummer, manadslon_ore,
         skatteavdrag_ore, lonekonto, har_bokford_lon, avslutad_vid,
         semesterratt_dagar, intjanade_semesterdagar, sparade_semesterdagar, uttagna_semesterdagar,
-        skapad_vid, uppdaterad_vid
+        loneform, timlon_ore, skapad_vid, uppdaterad_vid
  FROM anstallda";
 
 impl Db {

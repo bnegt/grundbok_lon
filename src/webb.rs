@@ -20,6 +20,7 @@ use crate::pdf::{alla_lonebesked_pdf, lonebesked_pdf};
 use crate::protokoll::{hemlighet_stammer, AnropKontext};
 use crate::semester::{RadSemesterInmatning, UppdateraSemesterInmatning};
 use crate::sjuklon::SjukfranvaroInmatning;
+use crate::timlon::{KonfigureraTimlonInmatning, TimlonRadInmatning};
 use crate::AppTillstand;
 
 /// Bygger HTTP-routern där varje anrop kräver rätt `X-Grundbok-Secret`.
@@ -60,6 +61,7 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         )
         .route("/api/anstallda/{id}/avsluta", post(api_avsluta_anstalld))
         .route("/api/anstallda/{id}/semester", put(api_uppdatera_semester))
+        .route("/api/anstallda/{id}/timlon", put(api_konfigurera_timlon))
         .route(
             "/api/korningar",
             get(api_lista_korningar).post(api_skapa_korning),
@@ -76,6 +78,10 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         .route(
             "/api/korningar/{id}/rader/{rad_id}/sjuklon",
             get(api_hamta_rad_sjuklon).put(api_uppdatera_rad_sjuklon),
+        )
+        .route(
+            "/api/korningar/{id}/rader/{rad_id}/timmar",
+            put(api_uppdatera_rad_timmar),
         )
         .route("/api/korningar/{id}/granska", post(api_granska_korning))
         .route("/api/korningar/{id}/utkast", post(api_aterga_utkast))
@@ -703,6 +709,44 @@ async fn api_uppdatera_rad_sjuklon(
     match tillstand
         .db
         .registrera_sjukfranvaro(anrop.foretag_id, id, rad_id, &inmatning)
+    {
+        Ok(k) => (StatusCode::OK, Json(k)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_konfigurera_timlon(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(inmatning): Json<KonfigureraTimlonInmatning>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand
+        .db
+        .konfigurera_timlon(anrop.foretag_id, id, &inmatning)
+    {
+        Ok(a) => (StatusCode::OK, Json(a)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_uppdatera_rad_timmar(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path((id, rad_id)): Path<(i64, i64)>,
+    Json(inmatning): Json<TimlonRadInmatning>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand
+        .db
+        .registrera_arbetade_timmar(anrop.foretag_id, id, rad_id, &inmatning)
     {
         Ok(k) => (StatusCode::OK, Json(k)).into_response(),
         Err(e) => fel_till_api_svar(e),
@@ -2515,6 +2559,6 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&kropp).unwrap();
         assert_eq!(json["status"], "ok");
         assert_eq!(json["namn"], "lon");
-        assert_eq!(json["schema_version"], 5);
+        assert_eq!(json["schema_version"], 6);
     }
 }
