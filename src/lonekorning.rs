@@ -275,7 +275,18 @@ impl Db {
             let (start_brutto, start_skatt) = if a.loneform == "timme" {
                 (0, 0)
             } else {
-                (a.manadslon_ore, a.skatteavdrag_ore)
+                let jamkning =
+                    crate::skattetabell::Jamkning::fran_db(&a.jamkning_typ, a.jamkning_varde);
+                let skatt = self
+                    .sla_upp_skatt(
+                        inmatning.ar,
+                        a.skattetabell_nr,
+                        a.skattekolumn,
+                        a.manadslon_ore,
+                        jamkning,
+                    )?
+                    .unwrap_or(a.skatteavdrag_ore);
+                (a.manadslon_ore, skatt)
             };
             let avgift =
                 berakna_arbetsgivaravgift(inmatning.ar, inmatning.manad, fodelsear, start_brutto)

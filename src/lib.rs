@@ -12,6 +12,7 @@ pub mod personnummer;
 pub mod protokoll;
 pub mod semester;
 pub mod sjuklon;
+pub mod skattetabell;
 pub mod timlon;
 pub mod webb;
 
