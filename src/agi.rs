@@ -25,6 +25,12 @@ pub struct AgiIndivid {
     pub personnummer: Personnummer,
     /// Ruta 011: Kontant bruttolön i hela kronor.
     pub ruta_011_kr: i64,
+    /// Ruta 012: Skattepliktiga förmåner utom bilförmån och drivmedel i hela kronor.
+    pub ruta_012_kr: i64,
+    /// Ruta 013: Bilförmån exkl. drivmedel i hela kronor.
+    pub ruta_013_kr: i64,
+    /// Ruta 042: Kryss för kostförmån.
+    pub ruta_042_kost: bool,
     /// Ruta 001: Avdragen preliminärskatt i hela kronor.
     pub ruta_001_kr: i64,
     pub avgift_text: String,
@@ -129,11 +135,15 @@ impl Db {
 
         for rad in &k.rader {
             let ruta_011_kr = rad.brutto_ore / 100;
+            let ruta_012_kr = rad.ovrig_forman_ore / 100;
+            let ruta_013_kr = rad.bilforman_ore / 100;
             let ruta_001_kr = rad.skatt_ore / 100;
             ruta_497_kr += ruta_001_kr;
 
-            let berakning = berakna_arbetsgivaravgift(ar, manad, rad.fodelsear, rad.brutto_ore)
-                .map_err(AnstalldFel::Validering)?;
+            let avgiftsunderlag_ore = rad.brutto_ore + rad.skattepliktig_forman_ore;
+            let berakning =
+                berakna_arbetsgivaravgift(ar, manad, rad.fodelsear, avgiftsunderlag_ore)
+                    .map_err(AnstalldFel::Validering)?;
             ordinarie_underlag_kr += berakning.ordinarie_underlag_kr;
             ung_underlag_kr += berakning.ung_underlag_kr;
             aldre_underlag_kr += berakning.aldre_underlag_kr;
@@ -143,6 +153,9 @@ impl Db {
                 anstalld_namn: rad.anstalld_namn.clone(),
                 personnummer: rad.personnummer.clone(),
                 ruta_011_kr,
+                ruta_012_kr,
+                ruta_013_kr,
+                ruta_042_kost: rad.har_kostforman,
                 ruta_001_kr,
                 avgift_text: rad.avgift_text.clone(),
             });
