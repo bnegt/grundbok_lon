@@ -42,6 +42,11 @@ const MIGRERINGAR: &[(i64, &str, &str)] = &[
         "0007_formaner",
         include_str!("../migrations/0007_formaner.sql"),
     ),
+    (
+        8,
+        "0008_skattetabeller",
+        include_str!("../migrations/0008_skattetabeller.sql"),
+    ),
 ];
 
 /// Trådsäker handtag till pluginets SQLite-databas.
@@ -193,17 +198,17 @@ mod tests {
         let dir = tempdir().unwrap();
         let db1 = Db::oppna_i_katalog(dir.path()).unwrap();
         assert!(dir.path().join(DATABAS_FILNAMN).exists());
-        assert_eq!(db1.schema_version().unwrap(), 7);
+        assert_eq!(db1.schema_version().unwrap(), 8);
         drop(db1);
 
         // Att öppna igen ska vara helt idempotent.
         let db2 = Db::oppna_i_katalog(dir.path()).unwrap();
-        assert_eq!(db2.schema_version().unwrap(), 7);
+        assert_eq!(db2.schema_version().unwrap(), 8);
     }
 
     #[test]
     fn i_minnet_fungerar() {
         let db = Db::i_minnet().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(db.schema_version().unwrap(), 8);
     }
 }

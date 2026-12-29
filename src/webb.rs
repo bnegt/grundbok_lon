@@ -21,6 +21,7 @@ use crate::pdf::{alla_lonebesked_pdf, lonebesked_pdf};
 use crate::protokoll::{hemlighet_stammer, AnropKontext};
 use crate::semester::{RadSemesterInmatning, UppdateraSemesterInmatning};
 use crate::sjuklon::SjukfranvaroInmatning;
+use crate::skattetabell::{ImporteraTabellInmatning, KonfigureraSkattInmatning};
 use crate::timlon::{KonfigureraTimlonInmatning, TimlonRadInmatning};
 use crate::AppTillstand;
 
@@ -63,6 +64,7 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         .route("/api/anstallda/{id}/avsluta", post(api_avsluta_anstalld))
         .route("/api/anstallda/{id}/semester", put(api_uppdatera_semester))
         .route("/api/anstallda/{id}/timlon", put(api_konfigurera_timlon))
+        .route("/api/anstallda/{id}/skatt", put(api_konfigurera_skatt))
         .route(
             "/api/korningar",
             get(api_lista_korningar).post(api_skapa_korning),
@@ -88,6 +90,10 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
             "/api/korningar/{id}/rader/{rad_id}/formaner",
             get(api_hamta_rad_formaner).put(api_uppdatera_rad_formaner),
         )
+        .route(
+            "/api/korningar/{id}/rader/{rad_id}/berakna-skatt",
+            post(api_berakna_rad_skatt),
+        )
         .route("/api/korningar/{id}/granska", post(api_granska_korning))
         .route("/api/korningar/{id}/utkast", post(api_aterga_utkast))
         .route("/api/korningar/{id}/provkor", post(api_provkor_korning))
@@ -97,6 +103,8 @@ pub fn bygg_router(tillstand: AppTillstand) -> Router {
         .route("/api/agi/{ar}", get(api_agi_ar))
         .route("/api/agi/{ar}/{manad}", get(api_agi_manad))
         .route("/api/semester/skuld", get(api_semester_skuld))
+        .route("/api/skattetabell/importera", post(api_importera_skattetabell))
+        .route("/api/skattetabell/ar", get(api_skattetabell_ar))
         .route("/health", get(halsa))
         .layer(middleware::from_fn_with_state(
             tillstand.clone(),
@@ -788,6 +796,79 @@ async fn api_uppdatera_rad_formaner(
         .registrera_formaner(anrop.foretag_id, id, rad_id, &inmatning)
     {
         Ok(k) => (StatusCode::OK, Json(k)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_konfigurera_skatt(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(inmatning): Json<KonfigureraSkattInmatning>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand
+        .db
+        .konfigurera_skatt(anrop.foretag_id, id, &inmatning)
+    {
+        Ok(a) => (StatusCode::OK, Json(a)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_berakna_rad_skatt(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Path((id, rad_id)): Path<(i64, i64)>,
+) -> Response {
+    let anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand
+        .db
+        .berakna_skatt_pa_rad(anrop.foretag_id, id, rad_id)
+    {
+        Ok(k) => (StatusCode::OK, Json(k)).into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_importera_skattetabell(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+    Json(inmatning): Json<ImporteraTabellInmatning>,
+) -> Response {
+    let _anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand
+        .db
+        .importera_skattetabell(inmatning.ar, &inmatning.csv)
+    {
+        Ok(antal) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ar": inmatning.ar, "importerade_rader": antal })),
+        )
+            .into_response(),
+        Err(e) => fel_till_api_svar(e),
+    }
+}
+
+async fn api_skattetabell_ar(
+    State(tillstand): State<AppTillstand>,
+    headers: HeaderMap,
+) -> Response {
+    let _anrop = match kontrollera_skriv_och_foretag(&headers, false) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tillstand.db.importerade_skattetabell_ar() {
+        Ok(ar) => (StatusCode::OK, Json(ar)).into_response(),
         Err(e) => fel_till_api_svar(e),
     }
 }
@@ -2598,6 +2679,6 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&kropp).unwrap();
         assert_eq!(json["status"], "ok");
         assert_eq!(json["namn"], "lon");
-        assert_eq!(json["schema_version"], 7);
+        assert_eq!(json["schema_version"], 8);
     }
 }
